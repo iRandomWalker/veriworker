@@ -1,0 +1,33 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "VeriWorkerWireContract",
+  "version": "0.1.0",
+  "workers": [
+    "invoice_po_auditor",
+    "contract_sow_redliner",
+    "statement_reconciler"
+  ],
+  "verdicts": [
+    "SETTLED_VERIFIED",
+    "QUARANTINED_INJECTION",
+    "ABSTAINED_NEEDS_HUMAN"
+  ],
+  "derivation_modes": [
+    "SPAN_QUOTE",
+    "DECIMAL_FORMULA"
+  ],
+  "token_categories": [
+    "PERSON",
+    "EMAIL",
+    "PHONE",
+    "TAXID",
+    "IBAN",
+    "GOVID",
+    "CARD",
+    "ACCT",
+    "ADDR",
+    "DATE",
+    "IP",
+    "URL"
+  ]
+}
