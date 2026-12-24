@@ -134,6 +134,37 @@ class TestOssCleanlinessCliAndHttp(unittest.TestCase):
             srv.server_close()
             thread.join(timeout=3.0)
 
+    def test_mcp_stdio_server_e2e_ndjson_and_framed(self) -> None:
+        from veriworker.mcp_server import serve_mcp_stdio
+
+        reqs = [
+            {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}},
+            {"jsonrpc": "2.0", "method": "notifications/initialized"},
+            {"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
+            {
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {
+                    "name": "veriworker_audit_invoice",
+                    "arguments": {
+                        "invoice_text": "Bill To: Dr. Elena Vance\nSeats | 4 x $25.00 = $130.00\nTotal Due: $130.00"
+                    },
+                },
+            },
+        ]
+        in_bytes = "\n".join(json.dumps(r) for r in reqs).encode("utf-8") + b"\n"
+        out_buf = io.BytesIO()
+        rc = serve_mcp_stdio(io.BytesIO(in_bytes), out_buf)
+        self.assertEqual(rc, 0)
+        lines = [json.loads(ln) for ln in out_buf.getvalue().decode("utf-8").splitlines() if ln.strip()]
+        self.assertEqual(len(lines), 3)
+        self.assertEqual(lines[0]["result"]["serverInfo"]["name"], "veriworker-oss")
+        self.assertEqual(len(lines[1]["result"]["tools"]), 4)
+        tool_out = json.loads(lines[2]["result"]["content"][0]["text"])
+        self.assertEqual(tool_out["verdict"], "SETTLED_VERIFIED")
+        self.assertEqual(tool_out["total_delta_amount"], "30.00")
+
 
 if __name__ == "__main__":
     unittest.main()

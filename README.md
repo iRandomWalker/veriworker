@@ -41,4 +41,28 @@ python3 -m veriworker reconcile payouts.csv --secondary bank_statement.csv
 
 # 4. Launch the minimal localhost developer workbench (default http://127.0.0.1:8886)
 python3 -m veriworker serve-local --port 8886
+
+# 5. Run as a zero-dependency MCP Server (Claude Desktop, Cursor, Windsurf, Cline, Antigravity)
+python3 -m veriworker mcp
 ```
+
+## Model Context Protocol (MCP) Configuration (`0` Dependencies)
+
+Add `veriworker` to your `claude_desktop_config.json`, Cursor MCP settings, or Antigravity MCP config:
+
+```json
+{
+  "mcpServers": {
+    "veriworker": {
+      "command": "python3",
+      "args": ["-m", "veriworker", "mcp"]
+    }
+  }
+}
+```
+
+Tools exposed locally (`0` cloud calls, `0` raw PII leaked):
+* `veriworker_tokenize_pii` — Reversible RAM PII TokenVault (`[PERSON_01]`, `[TAXID_01]`, `[IBAN_01]`)
+* `veriworker_audit_invoice` — Exact `Decimal` invoice & Purchase-Order overcharge auditor
+* `veriworker_redline_contract` — Byte-offset `[start_char..end_char]` contract, lease & SOW trap redliner
+* `veriworker_reconcile_statement` — Exact `Decimal` payout ledger vs. bank statement CSV reconciler

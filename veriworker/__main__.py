@@ -10,6 +10,7 @@ from typing import List, Optional
 
 from .contract import WorkerRunRequest
 from .local_server import VeriWorkerLocalHTTPServer
+from .mcp_server import serve_mcp_stdio
 from .token_vault import detokenize_from_vault, tokenize_to_vault
 from .workers import execute_worker
 
@@ -48,7 +49,12 @@ def main(argv: Optional[List[str]] = None) -> int:
     p_srv.add_argument("--host", default="127.0.0.1")
     p_srv.add_argument("--port", type=int, default=8886)
 
+    sub.add_parser("mcp", help="Run zero-dependency Model Context Protocol (MCP) stdio server")
+
     args = parser.parse_args(argv)
+
+    if args.cmd == "mcp":
+        return serve_mcp_stdio()
 
     if args.cmd == "tokenize":
         raw = _read_text_arg(args.input)
