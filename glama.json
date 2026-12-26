@@ -1,0 +1,14 @@
+{
+  "$schema": "https://glama.ai/mcp/schemas/server.json",
+  "maintainers": [
+    {
+      "github": "iRandomWalker"
+    }
+  ],
+  "name": "VeriWorker Zero-PII Verification MCP",
+  "homepage": "https://veriworker.com",
+  "license": "Apache-2.0",
+  "endpoint": "https://veriworker.com/mcp",
+  "transport": "streamable-http",
+  "categories": ["finance", "security", "privacy", "productivity"]
+}

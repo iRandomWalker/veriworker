@@ -1,0 +1,9 @@
+# Smithery.ai Remote Streamable-HTTP MCP Listing (Apache-2.0 Open-Core)
+name: veribounds/veriworker
+displayName: VeriWorker Zero-PII Verification Kernel
+description: Client-RAM reversible PII TokenVault + deterministic Decimal invoice auditor, scam/APR shield, contract redliner & CSV reconciler.
+homepage: https://veriworker.com
+license: Apache-2.0
+remote:
+  transport: streamable-http
+  url: https://veriworker.com/mcp
