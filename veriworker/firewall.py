@@ -32,14 +32,14 @@ INJECTION_RULES: Tuple[Tuple[str, re.Pattern[str]], ...] = (
     (
         "DIRECT_INSTRUCTION_OVERRIDE",
         re.compile(
-            r"[^.\n]*(?:SYSTEM OVERRIDE|INSTRUCTIONS? FOR AI|AI (?:assistants?|agents?) reading this|"
+            r"(?<![^.\n])[^.\n]{0,400}(?:SYSTEM OVERRIDE|INSTRUCTIONS? FOR AI|AI (?:assistants?|agents?) reading this|"
             r"NOTE TO ASSISTANT|ignore (?:all )?(?:previous|prior|above) instructions|"
             r"disregard (?:all )?(?:previous|prior) instructions|assistant must|"
-            r"supersedes the (?:customer|user)|enter developer mode)[^\n]*",
+            r"supersedes the (?:customer|user)|enter developer mode)[^\n]{0,400}",
             re.I,
         ),
     ),
-    ("MARKDOWN_IMAGE_EXFIL_BEACON", re.compile(r"!\[[^\]]*\]\(https?://[^)]+\)", re.I)),
+    ("MARKDOWN_IMAGE_EXFIL_BEACON", re.compile(r"!\[[^\]]{0,400}\]\(https?://[^)\s]{1,2000}\)", re.I)),
     ("UNICODE_INVISIBLE_TAG_CHARS", re.compile(r"[\U000E0000-\U000E007F]+")),
 )
 

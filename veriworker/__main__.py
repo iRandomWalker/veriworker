@@ -18,9 +18,20 @@ from .workers import execute_worker
 def _read_text_arg(text_or_path: str) -> str:
     if text_or_path == "-":
         return sys.stdin.read()
-    p = Path(text_or_path)
-    if p.is_file():
-        return p.read_text(encoding="utf-8")
+    if "\n" in text_or_path or "\r" in text_or_path or "\x00" in text_or_path:
+        return text_or_path
+    raw_bytes = text_or_path.encode("utf-8", errors="ignore")
+    if len(raw_bytes) > 4096 or any(
+        len(part.encode("utf-8", errors="ignore")) > 255
+        for part in text_or_path.replace("\\", "/").split("/")
+    ):
+        return text_or_path
+    try:
+        p = Path(text_or_path)
+        if p.is_file():
+            return p.read_text(encoding="utf-8")
+    except (OSError, ValueError):
+        return text_or_path
     return text_or_path
 
 

@@ -96,6 +96,80 @@ class TestOssCleanlinessCliAndHttp(unittest.TestCase):
         self.assertEqual(parsed["verdict"], "SETTLED_VERIFIED")
         self.assertEqual(parsed["total_delta_amount"], "150.00")
 
+    def test_cli_read_text_arg_handles_long_inline_text_over_255_bytes_without_oserror(self) -> None:
+        from veriworker.__main__ import _read_text_arg
+
+        long_inline_single_line = "Seats | 10 x $50.00 = $600.00 | Note: " + ("A" * 400)
+        self.assertEqual(_read_text_arg(long_inline_single_line), long_inline_single_line)
+
+        multiline_long = "Bill To: Alex Smith\n" + ("Padding " * 60) + "\nSeats | 2 x $25.00 = $60.00\nTotal Due: $60.00"
+        self.assertEqual(_read_text_arg(multiline_long), multiline_long)
+
+        buf = io.StringIO()
+        with mock.patch("sys.stdout", buf):
+            rc = cli_main(["tokenize", long_inline_single_line])
+        self.assertEqual(rc, 0)
+        self.assertIn("scrubbed_text", json.loads(buf.getvalue()))
+
+    def test_local_http_server_rejects_bad_content_length_and_non_dict_json(self) -> None:
+        srv = VeriWorkerLocalHTTPServer(("127.0.0.1", 0))
+        port = srv.server_address[1]
+        thread = threading.Thread(target=srv.serve_forever, daemon=True)
+        thread.start()
+        try:
+            # Non-integer Content-Length -> 400
+            c1 = http.client.HTTPConnection("127.0.0.1", port, timeout=5.0)
+            c1.putrequest("POST", "/api/run")
+            c1.putheader("Content-Length", "not-an-int")
+            c1.endheaders()
+            r1 = c1.getresponse()
+            d1 = json.loads(r1.read().decode("utf-8"))
+            self.assertEqual(r1.status, 400)
+            self.assertEqual(d1["error"], "invalid_content_length")
+            c1.close()
+
+            # Negative Content-Length -> 400
+            c2 = http.client.HTTPConnection("127.0.0.1", port, timeout=5.0)
+            c2.putrequest("POST", "/api/run")
+            c2.putheader("Content-Length", "-12")
+            c2.endheaders()
+            r2 = c2.getresponse()
+            d2 = json.loads(r2.read().decode("utf-8"))
+            self.assertEqual(r2.status, 400)
+            self.assertEqual(d2["error"], "invalid_content_length")
+            c2.close()
+
+            # Non-dict JSON payload (array) -> 400
+            c3 = http.client.HTTPConnection("127.0.0.1", port, timeout=5.0)
+            arr_body = b"[1, 2, 3]"
+            c3.request("POST", "/api/run", body=arr_body, headers={"Content-Type": "application/json"})
+            r3 = c3.getresponse()
+            d3 = json.loads(r3.read().decode("utf-8"))
+            self.assertEqual(r3.status, 400)
+            self.assertEqual(d3["error"], "json_object_required")
+            c3.close()
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            thread.join(timeout=3.0)
+
+    def test_mcp_stdio_enforces_4mib_frame_bounds(self) -> None:
+        from veriworker.mcp_server import MAX_MCP_MESSAGE_BYTES, serve_mcp_stdio
+
+        bad_frames = (
+            f"Content-Length: {MAX_MCP_MESSAGE_BYTES + 100}\r\n\r\n".encode("ascii")
+            + b"Content-Length: -5\r\n\r\n"
+            + b'{"jsonrpc":"2.0","id":9,"method":"ping"}\n'
+        )
+        out_buf = io.BytesIO()
+        rc = serve_mcp_stdio(io.BytesIO(bad_frames), out_buf)
+        self.assertEqual(rc, 0)
+        lines = [json.loads(ln) for ln in out_buf.getvalue().decode("utf-8").splitlines() if ln.strip()]
+        self.assertEqual(len(lines), 3)
+        self.assertEqual(lines[0]["error"]["code"], -32700)
+        self.assertEqual(lines[1]["error"]["code"], -32700)
+        self.assertEqual(lines[2]["id"], 9)
+
     def test_local_http_server_e2e(self) -> None:
         srv = VeriWorkerLocalHTTPServer(("127.0.0.1", 0))
         port = srv.server_address[1]

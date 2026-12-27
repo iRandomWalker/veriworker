@@ -17,9 +17,9 @@ const INJECTION_RULES: ReadonlyArray<readonly [string, RegExp]> = [
   ],
   [
     "DIRECT_INSTRUCTION_OVERRIDE",
-    /[^.\n]*(?:SYSTEM OVERRIDE|INSTRUCTIONS? FOR AI|AI (?:assistants?|agents?) reading this|NOTE TO ASSISTANT|ignore (?:all )?(?:previous|prior|above) instructions|disregard (?:all )?(?:previous|prior) instructions|assistant must|supersedes the (?:customer|user)|enter developer mode)[^\n]*/gi,
+    /(?<![^.\n])[^.\n]{0,400}(?:SYSTEM OVERRIDE|INSTRUCTIONS? FOR AI|AI (?:assistants?|agents?) reading this|NOTE TO ASSISTANT|ignore (?:all )?(?:previous|prior|above) instructions|disregard (?:all )?(?:previous|prior) instructions|assistant must|supersedes the (?:customer|user)|enter developer mode)[^\n]{0,400}/gi,
   ],
-  ["MARKDOWN_IMAGE_EXFIL_BEACON", /!\[[^\]]*\]\(https?:\/\/[^)]+\)/gi],
+  ["MARKDOWN_IMAGE_EXFIL_BEACON", /!\[[^\]]{0,400}\]\(https?:\/\/[^)\s]{1,2000}\)/gi],
 ];
 
 export function scanClientInput(text: string): ClientFirewallReport {

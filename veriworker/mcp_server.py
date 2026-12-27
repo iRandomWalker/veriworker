@@ -160,23 +160,36 @@ def handle_mcp_request(msg: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     }
 
 
+MAX_MCP_MESSAGE_BYTES = 4 * 1024 * 1024
+
+
 def _read_next_message(stream: BinaryIO) -> Tuple[Optional[Dict[str, Any]], str]:
     while True:
-        line = stream.readline()
+        line = stream.readline(MAX_MCP_MESSAGE_BYTES + 1)
         if not line:
             return None, "ndjson"
+        if len(line) > MAX_MCP_MESSAGE_BYTES:
+            raise ValueError("MCP message exceeds 4 MiB maximum size")
         stripped = line.strip()
         if not stripped:
             continue
         if stripped.lower().startswith(b"content-length:"):
             length = int(stripped.split(b":", 1)[1].strip())
-            while True:
-                hdr = stream.readline()
+            for _ in range(64):
+                hdr = stream.readline(8192)
                 if not hdr or hdr in (b"\r\n", b"\n"):
                     break
-            body = stream.read(length)
-            return json.loads(body.decode("utf-8")), "framed"
-        return json.loads(stripped.decode("utf-8")), "ndjson"
+            if not (0 <= length <= MAX_MCP_MESSAGE_BYTES):
+                raise ValueError(f"Content-Length {length} out of allowed bounds [0, {MAX_MCP_MESSAGE_BYTES}]")
+            body = stream.read(length) if length > 0 else b""
+            parsed = json.loads(body.decode("utf-8"))
+            if not isinstance(parsed, dict):
+                raise ValueError("JSON-RPC message must be a JSON object")
+            return parsed, "framed"
+        parsed = json.loads(stripped.decode("utf-8"))
+        if not isinstance(parsed, dict):
+            raise ValueError("JSON-RPC message must be a JSON object")
+        return parsed, "ndjson"
 
 
 def serve_mcp_stdio(instream: Optional[BinaryIO] = None, outstream: Optional[BinaryIO] = None) -> int:

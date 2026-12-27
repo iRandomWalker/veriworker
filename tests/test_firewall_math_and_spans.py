@@ -39,6 +39,20 @@ class TestFirewallMathAndSpans(unittest.TestCase):
         self.assertNotIn("abcdef0123456789", res.cleaned_text)
         self.assertIn("Subtotal: $450.00", res.cleaned_text)
 
+    def test_bounded_quantifiers_prevent_redos_on_long_unpunctuated_inputs(self) -> None:
+        import time
+        from veriworker.contract import WorkerRunRequest
+        from veriworker.workers import execute_worker
+
+        # 30,000-char single line without periods or newlines + repeated trigger prefix
+        adversarial = "Services Agreement for client " + ("automatically renew " * 800) + ("x" * 15000)
+        t0 = time.perf_counter()
+        fw = scan_and_sanitize_input(adversarial)
+        res = execute_worker(WorkerRunRequest(worker_id="contract_sow_redliner", scrubbed_input=fw.cleaned_text))
+        elapsed = time.perf_counter() - t0
+        self.assertLess(elapsed, 1.5, f"Regex scan took too long ({elapsed:.2f}s) — possible ReDoS!")
+        self.assertEqual(res.verdict, "SETTLED_VERIFIED")
+
     def test_action_policy_gates_financial_actions_with_hmac_approval(self) -> None:
         safe = enforce_action_policy("export_csv", {"rows": 12})
         self.assertTrue(safe.allowed)

@@ -33,6 +33,7 @@ class VeriWorkerLocalHTTPServer(ThreadingHTTPServer):
 
 class VeriWorkerLocalHandler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
+    timeout = 15
 
     def log_message(self, fmt: str, *args: object) -> None:
         return
@@ -84,7 +85,12 @@ class VeriWorkerLocalHandler(BaseHTTPRequestHandler):
         web_dir: Path = getattr(self.server, "web_dir", WEB_DIR)
         rel = "index.html" if path in ("/", "/index.html") else path.lstrip("/")
         candidate = (web_dir / rel).resolve()
-        if not str(candidate).startswith(str(web_dir.resolve())) or not candidate.is_file():
+        try:
+            candidate.relative_to(web_dir.resolve())
+        except ValueError:
+            self._send_json(HTTPStatus.NOT_FOUND, {"error": "not_found", "path": path})
+            return
+        if not candidate.is_file():
             self._send_json(HTTPStatus.NOT_FOUND, {"error": "not_found", "path": path})
             return
 
@@ -101,7 +107,15 @@ class VeriWorkerLocalHandler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:  # noqa: N802
         path = self.path.split("?", 1)[0]
-        length = int(self.headers.get("Content-Length", "0") or "0")
+        raw_cl = (self.headers.get("Content-Length") or "0").strip()
+        try:
+            length = int(raw_cl) if raw_cl else 0
+        except ValueError:
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid_content_length"})
+            return
+        if length < 0:
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid_content_length"})
+            return
         if length > 512 * 1024:
             self._send_json(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, {"error": "payload_too_large"})
             return
@@ -110,6 +124,9 @@ class VeriWorkerLocalHandler(BaseHTTPRequestHandler):
             payload = json.loads(raw_body.decode("utf-8"))
         except (UnicodeDecodeError, json.JSONDecodeError):
             self._send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid_json"})
+            return
+        if not isinstance(payload, dict):
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": "json_object_required"})
             return
 
         if path == "/api/tokenize-preview":

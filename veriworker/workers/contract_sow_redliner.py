@@ -26,7 +26,7 @@ _CLAUSE_DETECTORS: Tuple[Tuple[str, SeverityLevel, str, re.Pattern[str], str], .
         "HIGH",
         "Evergreen Auto-Renewal Lock-In Clause",
         re.compile(
-            r"[^.\n]*\b(?:automatically renew|auto[- ]?renew|evergreen)[^.\n]*(?:\d+\s*(?:days?|months?)|prior written notice)[^.\n]*\.?",
+            r"(?<![^.\n])[^.\n]{0,400}\b(?:automatically renew|auto[- ]?renew|evergreen)[^.\n]{0,400}(?:\d+\s*(?:days?|months?)|prior written notice)[^.\n]{0,400}\.?",
             re.I,
         ),
         "Counter-Redline: 'Renewal requires mutual written confirmation (email sufficient) within 15 days prior to term expiration; otherwise converts to month-to-month cancellable on 15 days notice.'",
@@ -36,7 +36,7 @@ _CLAUSE_DETECTORS: Tuple[Tuple[str, SeverityLevel, str, re.Pattern[str], str], .
         "CRITICAL",
         "Uncapped or One-Sided Indemnification / Liability Cap",
         re.compile(
-            r"[^.\n]*\b(?:unlimited liability|without limit(?:ation)? as to amount|indemnify,?\s*defend\s*and\s*hold\s*harmless[^.\n]*any and all claims|liability shall not exceed (?:one|1|two|2|three|3) months?)[^.\n]*\.?",
+            r"(?<![^.\n])[^.\n]{0,400}\b(?:unlimited liability|without limit(?:ation)? as to amount|indemnify,?\s*defend\s*and\s*hold\s*harmless[^.\n]{0,400}any and all claims|liability shall not exceed (?:one|1|two|2|three|3) months?)[^.\n]{0,400}\.?",
             re.I,
         ),
         "Counter-Redline: 'Each party's aggregate liability shall be mutually capped at twelve (12) months of fees paid under this Agreement, excluding willful misconduct or breach of confidentiality.'",
@@ -46,7 +46,7 @@ _CLAUSE_DETECTORS: Tuple[Tuple[str, SeverityLevel, str, re.Pattern[str], str], .
         "HIGH",
         "Unilateral Vendor Price Escalation Right",
         re.compile(
-            r"[^.\n]*\b(?:increase (?:fees|pricing|rates) at any time|sole discretion[^.\n]*(?:pricing|fees|rates)|automatic(?:ally)? increase[^.\n]*(?:[6-9]\d*%|1\d+%|cpi\s*\+\s*[4-9]%))[^.\n]*\.?",
+            r"(?<![^.\n])[^.\n]{0,400}\b(?:increase (?:fees|pricing|rates) at any time|sole discretion[^.\n]{0,400}(?:pricing|fees|rates)|automatic(?:ally)? increase[^.\n]{0,400}(?:[6-9]\d*%|1\d+%|cpi\s*\+\s*[4-9]%))[^.\n]{0,400}\.?",
             re.I,
         ),
         "Counter-Redline: 'Renewal fee increases require 60 days prior written notice and shall not exceed the lesser of 3% annually or CPI-U.'",
@@ -56,7 +56,7 @@ _CLAUSE_DETECTORS: Tuple[Tuple[str, SeverityLevel, str, re.Pattern[str], str], .
         "MEDIUM",
         "Punitive Payment Term Drag (Net-60/90 or Excessive Late Interest)",
         re.compile(
-            r"[^.\n]*\b(?:net[- ]?(?:60|75|90|120)|(?:2\.5|3|4|5)%\s*per\s*month\s*late)[^.\n]*\.?",
+            r"(?<![^.\n])[^.\n]{0,400}\b(?:net[- ]?(?:60|75|90|120)|(?:2\.5|3|4|5)%\s*per\s*month\s*late)[^.\n]{0,400}\.?",
             re.I,
         ),
         "Counter-Redline: 'Undisputed invoices are payable Net-30; late interest applies only after a 10-business-day written cure period at 1.0% per month.'",
@@ -66,7 +66,7 @@ _CLAUSE_DETECTORS: Tuple[Tuple[str, SeverityLevel, str, re.Pattern[str], str], .
         "CRITICAL",
         "Customer Data Training / Broad Perpetual IP License Grab",
         re.compile(
-            r"[^.\n]*\b(?:train(?:ing)?\s+(?:(?:its|their|shared|foundation|machine\s+learning|ml|ai|language)\s+){0,4}models|perpetual,?\s*irrevocable,?\s*worldwide,?\s*royalty[- ]?free license to (?:use,?\s*)?(?:modify|sublicense) customer data)[^.\n]*\.?",
+            r"(?<![^.\n])[^.\n]{0,400}\b(?:train(?:ing)?\s+(?:(?:its|their|shared|foundation|machine\s+learning|ml|ai|language)\s+){0,4}models|perpetual,?\s*irrevocable,?\s*worldwide,?\s*royalty[- ]?free license to (?:use,?\s*)?(?:modify|sublicense) customer data)[^.\n]{0,400}\.?",
             re.I,
         ),
         "Counter-Redline: 'Vendor shall maintain Zero-Data-Retention (ZDR) for model inference and shall never use Customer Data or prompts to train, fine-tune, or evaluate shared models.'",
