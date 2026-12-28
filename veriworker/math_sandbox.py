@@ -26,16 +26,20 @@ class FormulaEvaluationResult:
 
 def _to_decimal(val: object) -> Decimal:
     if isinstance(val, Decimal):
-        return val
-    if isinstance(val, bool):
+        d = val
+    elif isinstance(val, bool):
         raise ValueError("Boolean literals are not allowed in Decimal formulas")
-    if isinstance(val, int):
-        return Decimal(val)
-    if isinstance(val, float):
-        return Decimal(str(val))
-    if isinstance(val, str):
-        return Decimal(val.strip())
-    raise ValueError(f"Unsupported numeric type: {type(val).__name__}")
+    elif isinstance(val, int):
+        d = Decimal(val)
+    elif isinstance(val, float):
+        d = Decimal(str(val))
+    elif isinstance(val, str):
+        d = Decimal(val.strip())
+    else:
+        raise ValueError(f"Unsupported numeric type: {type(val).__name__}")
+    if not d.is_finite():
+        raise ValueError("Non-finite Decimal values (NaN/Infinity) are not allowed")
+    return d
 
 
 def _eval_node(node: ast.AST, env: Mapping[str, Decimal]) -> Decimal:
@@ -135,12 +139,15 @@ def evaluate_verified_formula(
     for k, v in (verified_bindings or {}).items():
         try:
             dec_env[str(k)] = _to_decimal(v)
-        except (InvalidOperation, ValueError) as exc:
+        except (InvalidOperation, ValueError, OverflowError) as exc:
             return FormulaEvaluationResult(ok=False, value=None, normalized_formula=clean, error=f"bad_binding:{k}:{exc}")
 
     try:
         result = _eval_node(tree, dec_env)
-    except (ValueError, InvalidOperation, DivisionByZero) as exc:
+    except (ValueError, InvalidOperation, DivisionByZero, OverflowError) as exc:
         return FormulaEvaluationResult(ok=False, value=None, normalized_formula=clean, error=str(exc))
+
+    if not result.is_finite():
+        return FormulaEvaluationResult(ok=False, value=None, normalized_formula=clean, error="non_finite_result")
 
     return FormulaEvaluationResult(ok=True, value=result, normalized_formula=clean, error=None)

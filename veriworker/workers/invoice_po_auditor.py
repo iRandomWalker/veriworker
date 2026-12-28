@@ -26,7 +26,7 @@ _MONEY_TOK = r"(?:(?:US\$|R\$|CHF|USD|EUR|GBP|INR|BRL|NGN|PHP|JPY|[$€£₹₦�
 
 # Matches e.g.: `Cloud Compute Nodes | 12 x $150.00 = $1,920.00` or `1. Consulting Hours - 10 @ €120,00 : €1.200,00`
 _QTY_PRICE_TOTAL_RE = re.compile(
-    r"^[ \t]*(?:[-*•]|\d+[.)])?[ \t]*(?P<desc>[A-Za-z][^\n|:@=]{2,70}?)[ \t]*(?:[|:\-][ \t]*)?"
+    r"^[ \t]*(?:[-*•]|\d+[.)])?[ \t]*(?P<desc>[=+\-@A-Za-z0-9][^\n:@]{2,70}?)[ \t]*(?:[|:\-][ \t]*)?"
     r"(?P<qty>\d+(?:\.\d+)?)[ \t]*(?:x|×|@|hrs?[ \t]*@|units?[ \t]*@)[ \t]*"
     r"(?P<unit>(?:US\$|R\$|CHF|USD|EUR|GBP|INR|BRL|NGN|PHP|JPY|[$€£₹₦₱¥])[ \t]*\d[\d.,' ]*|\d[\d.,]*)"
     r"[ \t]*(?:=|:|\||->|—|-)[ \t]*"
@@ -36,7 +36,7 @@ _QTY_PRICE_TOTAL_RE = re.compile(
 
 # Pipe or CSV table row: `SKU-101 | Managed API Seats | 8 | $95.00 | $760.00`
 _PIPE_LINE_RE = re.compile(
-    r"^[ \t]*(?P<desc>[A-Za-z0-9][^\n|,]{1,65}?)[ \t]*[|,][ \t]*(?P<qty>\d+(?:\.\d+)?)[ \t]*[|,][ \t]*"
+    r"^[ \t]*(?P<desc>[=+\-@A-Za-z0-9][^\n|,]{1,65}?)[ \t]*[|,][ \t]*(?P<qty>\d+(?:\.\d+)?)[ \t]*[|,][ \t]*"
     r"(?P<unit>[^\n|,]{1,22}?)[ \t]*[|,][ \t]*(?P<total>[^\n|,]{1,22}?)[ \t]*$",
     re.M,
 )
@@ -50,9 +50,9 @@ _SINGLE_AMOUNT_LINE_RE = re.compile(
 
 _SUMMARY_LABELS = {
     "subtotal": re.compile(r"^(?:sub[- ]?total|net amount|items total)$", re.I),
-    "tax": re.compile(r"^(?:sales tax|vat|gst|hst|tax(?:\s*\([^)]*\))?)$", re.I),
-    "shipping": re.compile(r"^(?:shipping|freight|delivery)$", re.I),
-    "discount": re.compile(r"^(?:discount|credit|promo(?:tion)?)$", re.I),
+    "tax": re.compile(r"^(?:sales tax|vat|gst|hst|tax)(?:\s*\([^)]*\))?$", re.I),
+    "shipping": re.compile(r"^(?:shipping|freight|delivery)(?:\s*\([^)]*\))?$", re.I),
+    "discount": re.compile(r"^(?:discount|credit|promo(?:tion)?)(?:\s*\([^)]*\))?$", re.I),
     "total": re.compile(r"^(?:total(?: due| amount)?|grand total|amount due|balance due|invoice total)$", re.I),
 }
 
@@ -71,6 +71,16 @@ _PO_RATE_RE = re.compile(
 
 def _q2(val: Decimal) -> Decimal:
     return val.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+
+
+def _csv_safe_text(val: str) -> str:
+    escaped = (val or "").replace('"', '""')
+    if escaped and (
+        escaped[0] in ("=", "+", "-", "@", "\t", "\r")
+        or escaped.lstrip(" ")[0:1] in ("=", "+", "-", "@")
+    ):
+        escaped = "'" + escaped
+    return f'"{escaped}"'
 
 
 def _norm_desc(s: str) -> str:
@@ -142,7 +152,8 @@ def run_invoice_po_auditor(req: WorkerRunRequest) -> WorkerRunResult:
                     (desc, qty, _q2(u_parsed.amount), _q2(t_parsed.amount), m.group(0), m.start(), m.end())
                 )
 
-        # 2. Extract summary lines & standalone fee lines
+        # 2. Extract summary lines & standalone fee lines (accumulating multiple tax, discount & shipping lines)
+        summary_entries: Dict[str, List[Tuple[Decimal, str, int, int]]] = {}
         summary_vals: Dict[str, Tuple[Decimal, str, int, int]] = {}
         fee_lines: List[Tuple[str, Decimal, str, int, int]] = []
 
@@ -158,7 +169,14 @@ def run_invoice_po_auditor(req: WorkerRunRequest) -> WorkerRunResult:
             matched_summary = False
             for skey, srx in _SUMMARY_LABELS.items():
                 if srx.match(label):
-                    summary_vals[skey] = (amt, m.group(0), m.start(), m.end())
+                    if skey in ("tax", "discount", "shipping"):
+                        summary_entries.setdefault(skey, []).append((amt, m.group(0), m.start(), m.end()))
+                        prev_amt = summary_vals[skey][0] if skey in summary_vals else Decimal("0.00")
+                        accum_amt = _q2(prev_amt + (abs(amt) if skey == "discount" else amt))
+                        summary_vals[skey] = (accum_amt, m.group(0), m.start(), m.end())
+                    else:
+                        summary_entries[skey] = [(amt, m.group(0), m.start(), m.end())]
+                        summary_vals[skey] = (amt, m.group(0), m.start(), m.end())
                     matched_summary = True
                     break
             if not matched_summary:
@@ -319,24 +337,27 @@ def run_invoice_po_auditor(req: WorkerRunRequest) -> WorkerRunResult:
                     )
                 )
 
-        # Verify summary lines (subtotal, tax, total)
-        for skey, (samt, squote, ss, se) in summary_vals.items():
-            c_sum = EvidenceClaim(
-                field_name=f"stated_{skey}",
-                extracted_value=str(samt),
-                derivation_mode="SPAN_QUOTE",
-                numeric_value=samt,
-                currency_or_unit=currency,
-                evidence_quote=squote,
-                start_char=ss,
-                end_char=se,
-            )
-            if verify_claim_span(text, c_sum).is_verified:
-                verified_count += 1
-                verified_dtos.append(c_sum.to_dict())
-                bindings[f"stated_{skey}"] = samt
-            else:
-                rejected_count += 1
+        # Verify summary lines (subtotal, tax, shipping, discount, total) against exact byte spans
+        for skey, entries in summary_entries.items():
+            for e_idx, (e_amt, squote, ss, se) in enumerate(entries, start=1):
+                fname = f"stated_{skey}" if len(entries) == 1 else f"stated_{skey}_{e_idx}"
+                c_sum = EvidenceClaim(
+                    field_name=fname,
+                    extracted_value=str(e_amt),
+                    derivation_mode="SPAN_QUOTE",
+                    numeric_value=e_amt,
+                    currency_or_unit=currency,
+                    evidence_quote=squote,
+                    start_char=ss,
+                    end_char=se,
+                )
+                if verify_claim_span(text, c_sum).is_verified:
+                    verified_count += 1
+                    verified_dtos.append(c_sum.to_dict())
+                else:
+                    rejected_count += 1
+            if skey in summary_vals:
+                bindings[f"stated_{skey}"] = summary_vals[skey][0]
 
         computed_items_plus_fees = _q2(stated_lines_sum + fee_sum)
         if "subtotal" in summary_vals and line_items:
@@ -388,15 +409,13 @@ def run_invoice_po_auditor(req: WorkerRunRequest) -> WorkerRunResult:
                     )
                 )
 
-        # Build QuickBooks / Xero clean CSV export
+        # Build QuickBooks / Xero clean CSV export (escaping `"` and neutralizing leading formula chars)
         csv_rows = ["line_no,description,quantity,unit_price,stated_total,verified_total,discrepancy,currency"]
         for idx, (desc, qty, unit_amt, stated_tot, _, _, _) in enumerate(line_items, start=1):
             exp_t = _q2(qty * unit_amt)
-            safe_d = desc.replace('"', '""')
-            csv_rows.append(f'{idx},"{safe_d}",{qty},{unit_amt},{stated_tot},{exp_t},{_q2(stated_tot - exp_t)},{currency}')
+            csv_rows.append(f"{idx},{_csv_safe_text(desc)},{qty},{unit_amt},{stated_tot},{exp_t},{_q2(stated_tot - exp_t)},{currency}")
         for f_idx, (flabel, famt, _, _, _) in enumerate(fee_lines, start=len(line_items) + 1):
-            safe_f = flabel.replace('"', '""')
-            csv_rows.append(f'{f_idx},"{safe_f}",1,{famt},{famt},{famt},0.00,{currency}')
+            csv_rows.append(f"{f_idx},{_csv_safe_text(flabel)},1,{famt},{famt},{famt},0.00,{currency}")
 
         if overcharge_total > Decimal("0.00"):
             bullet_lines = "\n".join(

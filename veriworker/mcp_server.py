@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import json
 import sys
-from typing import Any, BinaryIO, Dict, List, Optional, Tuple
+from typing import Any, BinaryIO, Dict, List, Mapping, Optional, Tuple
 
 from . import __version__
 from .contract import WorkerRunRequest
@@ -17,6 +17,36 @@ from .token_vault import detokenize_from_vault, tokenize_to_vault
 from .workers import execute_worker
 
 MCP_PROTOCOL_VERSION = "2024-11-05"
+_DOC_SEP = "\n\x00__VW_DOC_SEP__\x00\n"
+
+
+def _tokenize_document_pair(raw_primary: str, raw_secondary: str) -> Tuple[str, str, Dict[str, str]]:
+    if raw_secondary:
+        combined = tokenize_to_vault(f"{raw_primary}{_DOC_SEP}{raw_secondary}")
+        if _DOC_SEP in combined.scrubbed_text:
+            scrubbed_p, scrubbed_s = combined.scrubbed_text.split(_DOC_SEP, 1)
+        else:
+            scrubbed_p, scrubbed_s = combined.scrubbed_text, ""
+        return scrubbed_p, scrubbed_s, dict(combined.reverse_map)
+    vp = tokenize_to_vault(raw_primary)
+    return vp.scrubbed_text, "", dict(vp.reverse_map)
+
+
+def _detokenize_structure(obj: Any, reverse_map: Mapping[str, str]) -> Any:
+    if not reverse_map:
+        return obj
+    if isinstance(obj, str):
+        return detokenize_from_vault(obj, reverse_map)
+    if isinstance(obj, list):
+        return [_detokenize_structure(item, reverse_map) for item in obj]
+    if isinstance(obj, tuple):
+        return [_detokenize_structure(item, reverse_map) for item in obj]
+    if isinstance(obj, dict):
+        return {
+            (_detokenize_structure(k, reverse_map) if isinstance(k, str) else k): _detokenize_structure(v, reverse_map)
+            for k, v in obj.items()
+        }
+    return obj
 
 MCP_TOOLS: List[Dict[str, Any]] = [
     {
@@ -104,21 +134,20 @@ def _call_tool(name: str, args: Dict[str, Any]) -> Dict[str, Any]:
     raw_s = str(args.get(s_key) or "") if s_key else ""
     cur = str(args.get("currency_hint") or "AUTO")
 
-    vp = tokenize_to_vault(raw_p)
-    vs = tokenize_to_vault(raw_s)
-    merged_rev = {**vs.reverse_map, **vp.reverse_map}
+    scrubbed_p, scrubbed_s, merged_rev = _tokenize_document_pair(raw_p, raw_s)
 
     result = execute_worker(
         WorkerRunRequest(
             worker_id=wid,
-            scrubbed_input=vp.scrubbed_text,
-            secondary_scrubbed_input=vs.scrubbed_text,
+            scrubbed_input=scrubbed_p,
+            secondary_scrubbed_input=scrubbed_s,
             currency_hint=cur,
         )
     )
-    rendered = json.dumps(result.to_dict(), indent=2, ensure_ascii=False)
+    payload_obj = result.to_dict()
     if merged_rev:
-        rendered = detokenize_from_vault(rendered, merged_rev)
+        payload_obj = _detokenize_structure(payload_obj, merged_rev)
+    rendered = json.dumps(payload_obj, indent=2, ensure_ascii=False)
     return {"content": [{"type": "text", "text": rendered}], "isError": False}
 
 
@@ -163,32 +192,79 @@ def handle_mcp_request(msg: Dict[str, Any]) -> Optional[Dict[str, Any]]:
 MAX_MCP_MESSAGE_BYTES = 4 * 1024 * 1024
 
 
+class _MCPParseError(ValueError):
+    def __init__(self, message: str, mode: str = "ndjson") -> None:
+        super().__init__(message)
+        self.mode = mode
+
+
+def _write_mcp_frame(out: BinaryIO, raw: bytes, mode: str) -> None:
+    if mode == "framed":
+        out.write(f"Content-Length: {len(raw)}\r\n\r\n".encode("ascii") + raw)
+    else:
+        out.write(raw + b"\n")
+    out.flush()
+
+
 def _read_next_message(stream: BinaryIO) -> Tuple[Optional[Dict[str, Any]], str]:
     while True:
         line = stream.readline(MAX_MCP_MESSAGE_BYTES + 1)
         if not line:
             return None, "ndjson"
         if len(line) > MAX_MCP_MESSAGE_BYTES:
-            raise ValueError("MCP message exceeds 4 MiB maximum size")
+            guessed_mode = "framed" if line.lstrip().lower().startswith(b"content-length:") else "ndjson"
+            raise _MCPParseError("MCP message exceeds 4 MiB maximum size", mode=guessed_mode)
         stripped = line.strip()
         if not stripped:
             continue
         if stripped.lower().startswith(b"content-length:"):
-            length = int(stripped.split(b":", 1)[1].strip())
+            raw_len_val = stripped.split(b":", 1)[1].strip()
+            saw_blank = False
             for _ in range(64):
                 hdr = stream.readline(8192)
-                if not hdr or hdr in (b"\r\n", b"\n"):
+                if not hdr:
+                    raise _MCPParseError("Truncated EOF inside MCP header block", mode="framed")
+                if hdr in (b"\r\n", b"\n"):
+                    saw_blank = True
                     break
+            if not saw_blank:
+                raise _MCPParseError("MCP header block exceeded 64 lines", mode="framed")
+            try:
+                length = int(raw_len_val)
+            except ValueError as exc:
+                raise _MCPParseError(f"Invalid Content-Length header: {exc}", mode="framed") from exc
             if not (0 <= length <= MAX_MCP_MESSAGE_BYTES):
-                raise ValueError(f"Content-Length {length} out of allowed bounds [0, {MAX_MCP_MESSAGE_BYTES}]")
-            body = stream.read(length) if length > 0 else b""
-            parsed = json.loads(body.decode("utf-8"))
+                raise _MCPParseError(
+                    f"Content-Length {length} out of allowed bounds [0, {MAX_MCP_MESSAGE_BYTES}]",
+                    mode="framed",
+                )
+            chunks: List[bytes] = []
+            remaining = length
+            while remaining > 0:
+                chunk = stream.read(remaining)
+                if not chunk:
+                    break
+                chunks.append(chunk)
+                remaining -= len(chunk)
+            body = b"".join(chunks)
+            if len(body) < length:
+                raise _MCPParseError(
+                    f"Truncated EOF reading MCP frame body ({len(body)}/{length} bytes)",
+                    mode="framed",
+                )
+            try:
+                parsed = json.loads(body.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                raise _MCPParseError(str(exc), mode="framed") from exc
             if not isinstance(parsed, dict):
-                raise ValueError("JSON-RPC message must be a JSON object")
+                raise _MCPParseError("JSON-RPC message must be a JSON object", mode="framed")
             return parsed, "framed"
-        parsed = json.loads(stripped.decode("utf-8"))
+        try:
+            parsed = json.loads(stripped.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise _MCPParseError(str(exc), mode="ndjson") from exc
         if not isinstance(parsed, dict):
-            raise ValueError("JSON-RPC message must be a JSON object")
+            raise _MCPParseError("JSON-RPC message must be a JSON object", mode="ndjson")
         return parsed, "ndjson"
 
 
@@ -199,9 +275,12 @@ def serve_mcp_stdio(instream: Optional[BinaryIO] = None, outstream: Optional[Bin
         try:
             msg, mode = _read_next_message(inp)
         except (json.JSONDecodeError, UnicodeDecodeError, ValueError) as exc:
+            err_mode = exc.mode if isinstance(exc, _MCPParseError) else "ndjson"
             err = json.dumps({"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": str(exc)}}).encode("utf-8")
-            out.write(err + b"\n")
-            out.flush()
+            try:
+                _write_mcp_frame(out, err, err_mode)
+            except BrokenPipeError:
+                return 0
             continue
         if msg is None:
             return 0
@@ -209,8 +288,7 @@ def serve_mcp_stdio(instream: Optional[BinaryIO] = None, outstream: Optional[Bin
         if resp is None:
             continue
         raw = json.dumps(resp, ensure_ascii=False).encode("utf-8")
-        if mode == "framed":
-            out.write(f"Content-Length: {len(raw)}\r\n\r\n".encode("ascii") + raw)
-        else:
-            out.write(raw + b"\n")
-        out.flush()
+        try:
+            _write_mcp_frame(out, raw, mode)
+        except BrokenPipeError:
+            return 0

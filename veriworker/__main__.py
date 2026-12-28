@@ -6,13 +6,44 @@ import argparse
 import json
 from pathlib import Path
 import sys
-from typing import List, Optional
+from typing import Any, Dict, List, Mapping, Optional, Tuple
 
 from .contract import WorkerRunRequest
 from .local_server import VeriWorkerLocalHTTPServer
 from .mcp_server import serve_mcp_stdio
 from .token_vault import detokenize_from_vault, tokenize_to_vault
 from .workers import execute_worker
+
+_DOC_SEP = "\n\x00__VW_DOC_SEP__\x00\n"
+
+
+def _tokenize_document_pair(raw_primary: str, raw_secondary: str) -> Tuple[str, str, Dict[str, str]]:
+    if raw_secondary:
+        combined = tokenize_to_vault(f"{raw_primary}{_DOC_SEP}{raw_secondary}")
+        if _DOC_SEP in combined.scrubbed_text:
+            scrubbed_p, scrubbed_s = combined.scrubbed_text.split(_DOC_SEP, 1)
+        else:
+            scrubbed_p, scrubbed_s = combined.scrubbed_text, ""
+        return scrubbed_p, scrubbed_s, dict(combined.reverse_map)
+    vp = tokenize_to_vault(raw_primary)
+    return vp.scrubbed_text, "", dict(vp.reverse_map)
+
+
+def _detokenize_structure(obj: Any, reverse_map: Mapping[str, str]) -> Any:
+    if not reverse_map:
+        return obj
+    if isinstance(obj, str):
+        return detokenize_from_vault(obj, reverse_map)
+    if isinstance(obj, list):
+        return [_detokenize_structure(item, reverse_map) for item in obj]
+    if isinstance(obj, tuple):
+        return [_detokenize_structure(item, reverse_map) for item in obj]
+    if isinstance(obj, dict):
+        return {
+            (_detokenize_structure(k, reverse_map) if isinstance(k, str) else k): _detokenize_structure(v, reverse_map)
+            for k, v in obj.items()
+        }
+    return obj
 
 
 def _read_text_arg(text_or_path: str) -> str:
@@ -98,21 +129,20 @@ def main(argv: Optional[List[str]] = None) -> int:
     raw_primary = _read_text_arg(args.input)
     raw_secondary = _read_text_arg(args.secondary) if args.secondary else ""
 
-    vault_p = tokenize_to_vault(raw_primary)
-    vault_s = tokenize_to_vault(raw_secondary)
-    merged_reverse = {**vault_s.reverse_map, **vault_p.reverse_map}
+    scrubbed_p, scrubbed_s, merged_reverse = _tokenize_document_pair(raw_primary, raw_secondary)
 
     result = execute_worker(
         WorkerRunRequest(
             worker_id=cmd_to_worker[args.cmd],
-            scrubbed_input=vault_p.scrubbed_text,
-            secondary_scrubbed_input=vault_s.scrubbed_text,
+            scrubbed_input=scrubbed_p,
+            secondary_scrubbed_input=scrubbed_s,
             currency_hint=args.currency,
         )
     )
-    out_json = json.dumps(result.to_dict(), indent=2, ensure_ascii=False)
+    payload_obj = result.to_dict()
     if not args.no_rehydrate and merged_reverse:
-        out_json = detokenize_from_vault(out_json, merged_reverse)
+        payload_obj = _detokenize_structure(payload_obj, merged_reverse)
+    out_json = json.dumps(payload_obj, indent=2, ensure_ascii=False)
     print(out_json)
     return 0
 

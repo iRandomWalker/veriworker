@@ -57,6 +57,43 @@ async function dispatchVerifiedRun(
   return (await res.json()) as WorkerRunResultDTO;
 }
 
+const DOC_SEP = "\n\x00__VW_DOC_SEP__\x00\n";
+
+function tokenizeDocumentPair(
+  rawPrimary: string,
+  rawSecondary: string,
+  spec: VaultPatternFile
+): {
+  readonly scrubbedPrimary: ScrubbedText;
+  readonly scrubbedSecondary: ScrubbedText;
+  readonly reverseMap: ReadonlyMap<string, string>;
+  readonly uniqueEntities: number;
+} {
+  if (rawSecondary.length > 0) {
+    const combined = tokenizeToVault(`${rawPrimary}${DOC_SEP}${rawSecondary}`, spec);
+    const sepIdx = combined.scrubbedText.indexOf(DOC_SEP);
+    const pPart = (
+      sepIdx >= 0 ? combined.scrubbedText.slice(0, sepIdx) : combined.scrubbedText
+    ) as ScrubbedText;
+    const sPart = (
+      sepIdx >= 0 ? combined.scrubbedText.slice(sepIdx + DOC_SEP.length) : ""
+    ) as ScrubbedText;
+    return {
+      scrubbedPrimary: pPart,
+      scrubbedSecondary: sPart,
+      reverseMap: combined.reverseMap,
+      uniqueEntities: combined.uniqueEntities,
+    };
+  }
+  const vp = tokenizeToVault(rawPrimary, spec);
+  return {
+    scrubbedPrimary: vp.scrubbedText,
+    scrubbedSecondary: "" as ScrubbedText,
+    reverseMap: vp.reverseMap,
+    uniqueEntities: vp.uniqueEntities,
+  };
+}
+
 function escapeHtml(raw: string): string {
   return raw
     .replace(/&/g, "&amp;")
@@ -125,15 +162,22 @@ export function mountWorkbench(): void {
   }
 
   const refreshLiveVaultCounter = (): void => {
-    const pVault = tokenizeToVault(primaryEl.value, vaultSpec);
-    const sVault = tokenizeToVault(secondaryEl?.value ?? "", vaultSpec);
-    const fw = scanClientInput(pVault.scrubbedText);
-    const totalIds = pVault.uniqueEntities + sVault.uniqueEntities;
+    const pair = tokenizeDocumentPair(
+      primaryEl.value,
+      secondaryEl?.value ?? "",
+      vaultSpec
+    );
+    const fwP = scanClientInput(pair.scrubbedPrimary);
+    const fwS = scanClientInput(pair.scrubbedSecondary);
+    const totalIds = pair.uniqueEntities;
+    const hasInj = fwP.hasInjection || fwS.hasInjection;
     if (vaultBadge) {
       vaultBadge.textContent =
         totalIds > 0
-          ? `On-Device Vault: ${totalIds} Private ID${totalIds === 1 ? "" : "s"} Kept in RAM${fw.hasInjection ? " · Injection Shield Armed" : ""}`
-          : "On-Device PII Vault Ready (0 IDs leave device)";
+          ? `On-Device Vault: ${totalIds} Private ID${totalIds === 1 ? "" : "s"} Kept in RAM${hasInj ? " · Injection Shield Armed" : ""}`
+          : hasInj
+            ? "On-Device PII Vault Ready · Injection Shield Armed"
+            : "On-Device PII Vault Ready (0 IDs leave device)";
     }
   };
 
@@ -182,15 +226,14 @@ export function mountWorkbench(): void {
     runBtn.textContent = "Verifying...";
 
     try {
-      const vaultP = tokenizeToVault(rawPrimary, vaultSpec);
-      const vaultS = tokenizeToVault(secondaryEl?.value ?? "", vaultSpec);
-
-      const mergedReverse = new Map<string, string>();
-      vaultS.reverseMap.forEach((v, k) => mergedReverse.set(k, v));
-      vaultP.reverseMap.forEach((v, k) => mergedReverse.set(k, v));
-
-      const scrubbedPrimary: ScrubbedText = vaultP.scrubbedText;
-      const scrubbedSecondary: ScrubbedText = vaultS.scrubbedText;
+      const pair = tokenizeDocumentPair(
+        rawPrimary,
+        secondaryEl?.value ?? "",
+        vaultSpec
+      );
+      const mergedReverse = pair.reverseMap;
+      const scrubbedPrimary: ScrubbedText = pair.scrubbedPrimary;
+      const scrubbedSecondary: ScrubbedText = pair.scrubbedSecondary;
 
       if (scrubbedPreviewEl) {
         scrubbedPreviewEl.textContent =
@@ -248,6 +291,15 @@ export function mountWorkbench(): void {
           )
           .join("");
       }
+    } catch (err) {
+      const errMsg =
+        err instanceof Error ? err.message : "Verification request failed";
+      if (resultsSheet) resultsSheet.removeAttribute("hidden");
+      if (headlineEl) headlineEl.textContent = `Verification Error — ${errMsg}`;
+      if (metaRibbonEl) {
+        metaRibbonEl.textContent =
+          "On-device TokenVault protected your input (0 raw private IDs leaked).";
+      }
     } finally {
       runBtn.disabled = false;
       runBtn.textContent = "Verify Now";
@@ -272,7 +324,11 @@ export function mountWorkbench(): void {
     a.href = url;
     a.download = `veriworker-${activeWorker}-verified.csv`;
     a.click();
-    URL.revokeObjectURL(url);
+    if (typeof setTimeout === "function") {
+      setTimeout(() => URL.revokeObjectURL(url), 1500);
+    } else {
+      URL.revokeObjectURL(url);
+    }
   });
 }
 

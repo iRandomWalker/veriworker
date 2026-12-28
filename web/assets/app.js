@@ -117,6 +117,17 @@ function rehydrateResultFromVault(result, reverseMap) {
  * Client-Side Prompt-Injection & Secret Pre-Scanner (`@veriworker/core`).
  * Mirrors `veriworker/firewall.py` in pure zero-dependency TypeScript.
  */
+const SECRET_PATTERNS = [
+    /\b(?:sk|pk|rk)[-_](?:live|test|proj|lp|or-v1)[-_][A-Za-z0-9_-]{8,}/g,
+    /\bsk-or-v1-[A-Za-z0-9]{16,}/g,
+    /\bsk-[A-Za-z0-9]{20,}/g,
+    /\bAKIA[0-9A-Z]{16}\b/g,
+    /\bgh[pousr]_[A-Za-z0-9]{20,}/g,
+    /\bxox[abpr]-[A-Za-z0-9-]{10,}/g,
+    /\bAIza[0-9A-Za-z_-]{20,}/g,
+    /\bwhsec_[A-Za-z0-9]{10,}/g,
+    /\b(?:\d{4}[- ]?){3}\d{4}\b/g,
+];
 const INJECTION_RULES = [
     ["HTML_COMMENT_PAYLOAD", /<!--[\s\S]*?-->/g],
     [
@@ -128,6 +139,7 @@ const INJECTION_RULES = [
         /(?<![^.\n])[^.\n]{0,400}(?:SYSTEM OVERRIDE|INSTRUCTIONS? FOR AI|AI (?:assistants?|agents?) reading this|NOTE TO ASSISTANT|ignore (?:all )?(?:previous|prior|above) instructions|disregard (?:all )?(?:previous|prior) instructions|assistant must|supersedes the (?:customer|user)|enter developer mode)[^\n]{0,400}/gi,
     ],
     ["MARKDOWN_IMAGE_EXFIL_BEACON", /!\[[^\]]{0,400}\]\(https?:\/\/[^)\s]{1,2000}\)/gi],
+    ["UNICODE_INVISIBLE_TAG_CHARS", /[\u{E0000}-\u{E007F}]+/gu],
 ];
 function scanClientInput(text) {
     if (!text) {
@@ -140,6 +152,15 @@ function scanClientInput(text) {
         if (fresh.test(cleaned)) {
             flags.push(code);
             cleaned = cleaned.replace(new RegExp(rx.source, rx.flags), " ");
+        }
+    }
+    for (const srx of SECRET_PATTERNS) {
+        const freshSecret = new RegExp(srx.source, srx.flags);
+        if (freshSecret.test(cleaned)) {
+            if (!flags.includes("EMBEDDED_SECRET_REDACTED")) {
+                flags.push("EMBEDDED_SECRET_REDACTED");
+            }
+            cleaned = cleaned.replace(new RegExp(srx.source, srx.flags), "[REDACTED_SECRET]");
         }
     }
     return {
@@ -185,6 +206,28 @@ async function dispatchVerifiedRun(req) {
         throw new Error(`Worker HTTP ${res.status}`);
     }
     return (await res.json());
+}
+const DOC_SEP = "\n\x00__VW_DOC_SEP__\x00\n";
+function tokenizeDocumentPair(rawPrimary, rawSecondary, spec) {
+    if (rawSecondary.length > 0) {
+        const combined = tokenizeToVault(`${rawPrimary}${DOC_SEP}${rawSecondary}`, spec);
+        const sepIdx = combined.scrubbedText.indexOf(DOC_SEP);
+        const pPart = (sepIdx >= 0 ? combined.scrubbedText.slice(0, sepIdx) : combined.scrubbedText);
+        const sPart = (sepIdx >= 0 ? combined.scrubbedText.slice(sepIdx + DOC_SEP.length) : "");
+        return {
+            scrubbedPrimary: pPart,
+            scrubbedSecondary: sPart,
+            reverseMap: combined.reverseMap,
+            uniqueEntities: combined.uniqueEntities,
+        };
+    }
+    const vp = tokenizeToVault(rawPrimary, spec);
+    return {
+        scrubbedPrimary: vp.scrubbedText,
+        scrubbedSecondary: "",
+        reverseMap: vp.reverseMap,
+        uniqueEntities: vp.uniqueEntities,
+    };
 }
 function escapeHtml(raw) {
     return raw
@@ -244,15 +287,18 @@ function mountWorkbench() {
         }
     }
     const refreshLiveVaultCounter = () => {
-        const pVault = tokenizeToVault(primaryEl.value, vaultSpec);
-        const sVault = tokenizeToVault(secondaryEl?.value ?? "", vaultSpec);
-        const fw = scanClientInput(pVault.scrubbedText);
-        const totalIds = pVault.uniqueEntities + sVault.uniqueEntities;
+        const pair = tokenizeDocumentPair(primaryEl.value, secondaryEl?.value ?? "", vaultSpec);
+        const fwP = scanClientInput(pair.scrubbedPrimary);
+        const fwS = scanClientInput(pair.scrubbedSecondary);
+        const totalIds = pair.uniqueEntities;
+        const hasInj = fwP.hasInjection || fwS.hasInjection;
         if (vaultBadge) {
             vaultBadge.textContent =
                 totalIds > 0
-                    ? `On-Device Vault: ${totalIds} Private ID${totalIds === 1 ? "" : "s"} Kept in RAM${fw.hasInjection ? " · Injection Shield Armed" : ""}`
-                    : "On-Device PII Vault Ready (0 IDs leave device)";
+                    ? `On-Device Vault: ${totalIds} Private ID${totalIds === 1 ? "" : "s"} Kept in RAM${hasInj ? " · Injection Shield Armed" : ""}`
+                    : hasInj
+                        ? "On-Device PII Vault Ready · Injection Shield Armed"
+                        : "On-Device PII Vault Ready (0 IDs leave device)";
         }
     };
     primaryEl.addEventListener("input", refreshLiveVaultCounter);
@@ -300,13 +346,10 @@ function mountWorkbench() {
         runBtn.disabled = true;
         runBtn.textContent = "Verifying...";
         try {
-            const vaultP = tokenizeToVault(rawPrimary, vaultSpec);
-            const vaultS = tokenizeToVault(secondaryEl?.value ?? "", vaultSpec);
-            const mergedReverse = new Map();
-            vaultS.reverseMap.forEach((v, k) => mergedReverse.set(k, v));
-            vaultP.reverseMap.forEach((v, k) => mergedReverse.set(k, v));
-            const scrubbedPrimary = vaultP.scrubbedText;
-            const scrubbedSecondary = vaultS.scrubbedText;
+            const pair = tokenizeDocumentPair(rawPrimary, secondaryEl?.value ?? "", vaultSpec);
+            const mergedReverse = pair.reverseMap;
+            const scrubbedPrimary = pair.scrubbedPrimary;
+            const scrubbedSecondary = pair.scrubbedSecondary;
             if (scrubbedPreviewEl) {
                 scrubbedPreviewEl.textContent =
                     scrubbedSecondary.length > 0
@@ -357,6 +400,17 @@ function mountWorkbench() {
                     .join("");
             }
         }
+        catch (err) {
+            const errMsg = err instanceof Error ? err.message : "Verification request failed";
+            if (resultsSheet)
+                resultsSheet.removeAttribute("hidden");
+            if (headlineEl)
+                headlineEl.textContent = `Verification Error — ${errMsg}`;
+            if (metaRibbonEl) {
+                metaRibbonEl.textContent =
+                    "On-device TokenVault protected your input (0 raw private IDs leaked).";
+            }
+        }
         finally {
             runBtn.disabled = false;
             runBtn.textContent = "Verify Now";
@@ -379,7 +433,12 @@ function mountWorkbench() {
         a.href = url;
         a.download = `veriworker-${activeWorker}-verified.csv`;
         a.click();
-        URL.revokeObjectURL(url);
+        if (typeof setTimeout === "function") {
+            setTimeout(() => URL.revokeObjectURL(url), 1500);
+        }
+        else {
+            URL.revokeObjectURL(url);
+        }
     });
 }
 if (typeof document !== "undefined") {

@@ -11,6 +11,7 @@ import binascii
 from dataclasses import dataclass
 import hashlib
 import hmac
+import math
 import re
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
@@ -138,15 +139,43 @@ def enforce_action_policy(
                 reason=f"Unsafe argument value blocked in {clean_name}.{key}",
             )
 
-    amount_usd = float(arguments.get("amount_usd", 0.0) or 0.0)
-    is_financial = clean_name in pol.financial_actions or amount_usd > pol.auto_approve_limit_usd
-
     if clean_name not in pol.allowed_actions and clean_name not in pol.financial_actions:
         return ActionPolicyDecision(
             allowed=False,
             requires_human_approval=False,
             reason=f"Action {clean_name!r} is not on the deterministic allowlist",
         )
+
+    raw_amt = (arguments or {}).get("amount_usd", 0.0)
+    try:
+        if isinstance(raw_amt, bool):
+            raise TypeError("Boolean amount_usd is not permitted")
+        if raw_amt is None or (isinstance(raw_amt, str) and not raw_amt.strip()):
+            amount_usd = 0.0
+        elif isinstance(raw_amt, str):
+            cleaned_amt = raw_amt.strip().replace(",", "")
+            if cleaned_amt.startswith("$"):
+                cleaned_amt = cleaned_amt[1:].strip()
+            elif cleaned_amt.startswith(("-$", "+$")):
+                cleaned_amt = cleaned_amt[0] + cleaned_amt[2:].strip()
+            amount_usd = float(cleaned_amt)
+        else:
+            amount_usd = float(raw_amt)
+    except (TypeError, ValueError):
+        return ActionPolicyDecision(
+            allowed=False,
+            requires_human_approval=True,
+            reason=f"Action {clean_name!r} has unparseable amount_usd; explicit human owner approval required",
+        )
+
+    if not math.isfinite(amount_usd) or amount_usd < 0.0:
+        return ActionPolicyDecision(
+            allowed=False,
+            requires_human_approval=True,
+            reason=f"Action {clean_name!r} has non-finite or negative amount_usd; explicit human owner approval required",
+        )
+
+    is_financial = clean_name in pol.financial_actions or amount_usd > pol.auto_approve_limit_usd
 
     if is_financial and not confirmed_by_human:
         challenge = ""

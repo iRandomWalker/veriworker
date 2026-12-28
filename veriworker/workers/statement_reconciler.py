@@ -34,6 +34,7 @@ class _LedgerRow:
     raw_line: str
     start_char: int
     end_char: int
+    derived_net: bool = False
 
 
 _SECTION_SPLIT_RE = re.compile(r"^[ \t]*---+[ \t]*$|^[ \t]*===[ \t]*.*===[ \t]*$|^[ \t]*BANK STATEMENT[ \t]*:?[ \t]*$", re.I | re.M)
@@ -45,7 +46,24 @@ def _q2(v: Decimal) -> Decimal:
     return v.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
 
 
-def _parse_rows(text: str, currency: str) -> List[_LedgerRow]:
+def _csv_safe_text(val: str) -> str:
+    escaped = (val or "").replace('"', '""')
+    if escaped and (
+        escaped[0] in ("=", "+", "-", "@", "\t", "\r")
+        or escaped.lstrip(" ")[0:1] in ("=", "+", "-", "@")
+    ):
+        escaped = "'" + escaped
+    return f'"{escaped}"'
+
+
+def _unquote_col(s: str) -> str:
+    t = s.strip()
+    if len(t) >= 2 and t[0] == '"' and t[-1] == '"':
+        return t[1:-1].replace('""', '"')
+    return t
+
+
+def _parse_rows(text: str, currency: str, *, fallback_prefix: str = "LROW") -> List[_LedgerRow]:
     rows: List[_LedgerRow] = []
     offset = 0
     for line in text.splitlines(keepends=True):
@@ -55,19 +73,18 @@ def _parse_rows(text: str, currency: str) -> List[_LedgerRow]:
         if not stripped or _HEADER_SKIP_RE.match(stripped) or stripped.startswith("#"):
             continue
 
-        # Split by pipe, tab, semicolon, or comma (preserving numbers like `$1,240.50` when quoted or single-comma)
+        # Split by pipe, tab, semicolon, or comma (preserving numbers like `$1,240.50` or `€2.000,00` when `, ` separates columns)
         if "|" in stripped:
-            cols = [c.strip().strip('"') for c in stripped.split("|")]
+            cols = [_unquote_col(c) for c in stripped.split("|")]
         elif "\t" in stripped:
-            cols = [c.strip().strip('"') for c in stripped.split("\t")]
+            cols = [_unquote_col(c) for c in stripped.split("\t")]
         elif ";" in stripped:
-            cols = [c.strip().strip('"') for c in stripped.split(";")]
+            cols = [_unquote_col(c) for c in stripped.split(";")]
         elif "," in stripped:
-            # Preserve EU/LatAm unquoted decimal commas (e.g. `€2.000,00, €80,00`) by splitting on `, ` when present
-            if re.search(r",\s+", stripped) and re.search(r"\d,\d{2}\b", stripped):
-                cols = [c.strip().strip('"') for c in re.split(r',\s+(?=(?:[^"]*"[^"]*")*[^"]*$)', stripped)]
+            if re.search(r",\s+", stripped) and (re.search(r"\d,\d{2}\b", stripped) or re.search(r"\d,\d{3}\b", stripped)):
+                cols = [_unquote_col(c) for c in re.split(r',\s+(?=(?:[^"]*"[^"]*")*[^"]*$)', stripped)]
             else:
-                cols = [c.strip().strip('"') for c in re.split(r',(?=(?:[^"]*"[^"]*")*[^"]*$)', stripped)]
+                cols = [_unquote_col(c) for c in re.split(r',(?=(?:[^"]*"[^"]*")*[^"]*$)', stripped)]
         else:
             cols = [stripped]
 
@@ -84,30 +101,32 @@ def _parse_rows(text: str, currency: str) -> List[_LedgerRow]:
             else:
                 text_parts.append(col)
 
-        if not nums and len(cols) == 1:
-            # Fallback: extract trailing money token on free-text ledger line
+        if not nums:
+            # Fallback: extract trailing money token on free-text or mixed-delimiter ledger line
             m = re.search(r"((?:US\$|R\$|CHF|USD|EUR|GBP|INR|[$€£₹₦₱¥])\s*[-+]?\d[\d.,']*|\([-+]?\$?\d[\d.,']*\)|[-+]?\d+\.\d{2})\s*$", stripped)
             if m:
                 p_tail = parse_currency_amount(m.group(1), default_currency=currency)
                 if p_tail is not None:
                     nums.append(_q2(p_tail.amount))
-                    text_parts = [stripped[: m.start()].strip(" :-|")]
+                    text_parts = [stripped[: m.start()].strip(" :-|,")]
 
         if not nums:
             continue
 
         # Interpret columns: if 3 numbers & gross - fee == net, capture fee!
+        derived_net = False
         if len(nums) >= 3 and abs((nums[0] - abs(nums[1])) - nums[2]) <= Decimal("0.02"):
             gross, fee, net = nums[0], abs(nums[1]), nums[2]
         elif len(nums) == 2 and nums[0] > nums[1] >= Decimal("0") and nums[1] < nums[0] * Decimal("0.15"):
             gross, fee, net = nums[0], nums[1], _q2(nums[0] - nums[1])
+            derived_net = True
         else:
             gross = nums[-1]
             fee = Decimal("0.00")
             net = gross
 
         ref_m = _REF_TOKEN_RE.search(stripped)
-        ref_id = ref_m.group(0).upper() if ref_m else f"ROW-{len(rows) + 1:02d}"
+        ref_id = ref_m.group(0).upper() if ref_m else f"{fallback_prefix}-{len(rows) + 1:02d}"
         desc = " ".join(p for p in text_parts if p).strip() or ref_id
         line_clean = line.rstrip("\r\n")
         rows.append(
@@ -120,6 +139,7 @@ def _parse_rows(text: str, currency: str) -> List[_LedgerRow]:
                 raw_line=line_clean,
                 start_char=start,
                 end_char=start + len(line_clean),
+                derived_net=derived_net,
             )
         )
     return rows
@@ -141,8 +161,8 @@ def run_statement_reconciler(req: WorkerRunRequest) -> WorkerRunResult:
     currency = detect_dominant_currency(f"{raw_a}\n{raw_b}", fallback=req.currency_hint)
 
     def _deterministic_attempt() -> Tuple[object, int, int, bool, Tuple[str, ...]]:
-        ledger_rows = _parse_rows(raw_a, currency)
-        bank_rows = _parse_rows(raw_b, currency) if raw_b.strip() else []
+        ledger_rows = _parse_rows(raw_a, currency, fallback_prefix="LROW")
+        bank_rows = _parse_rows(raw_b, currency, fallback_prefix="BROW") if raw_b.strip() else []
 
         if not ledger_rows:
             return (
@@ -173,19 +193,53 @@ def run_statement_reconciler(req: WorkerRunRequest) -> WorkerRunResult:
             )
 
         for idx, r in enumerate(ledger_rows, start=1):
-            c = EvidenceClaim(
-                field_name=f"ledger_{idx}_{r.ref_id}",
-                extracted_value=f"{r.ref_id}: {r.net}",
-                derivation_mode="SPAN_QUOTE",
-                numeric_value=r.net,
-                currency_or_unit=currency,
-                evidence_quote=r.raw_line,
-                start_char=r.start_char,
-                end_char=r.end_char,
-            )
-            if verify_claim_span(raw_a, c).is_verified:
-                verified_count += 1
-                verified_dtos.append(c.to_dict())
+            if r.derived_net:
+                c_gross = EvidenceClaim(
+                    field_name=f"ledger_{idx}_{r.ref_id}_gross",
+                    extracted_value=f"{r.ref_id}: {r.gross}",
+                    derivation_mode="SPAN_QUOTE",
+                    numeric_value=r.gross,
+                    currency_or_unit=currency,
+                    evidence_quote=r.raw_line,
+                    start_char=r.start_char,
+                    end_char=r.end_char,
+                )
+                if verify_claim_span(raw_a, c_gross).is_verified:
+                    verified_count += 1
+                    verified_dtos.append(c_gross.to_dict())
+                else:
+                    rejected_count += 1
+
+                row_bindings = {"gross": r.gross, "fee": r.fee}
+                c_net = EvidenceClaim(
+                    field_name=f"ledger_{idx}_{r.ref_id}",
+                    extracted_value=f"{r.ref_id}: {r.net}",
+                    derivation_mode="DECIMAL_FORMULA",
+                    numeric_value=r.net,
+                    currency_or_unit=currency,
+                    decimal_formula="gross - fee",
+                )
+                if verify_claim_span(raw_a, c_net, verified_bindings=row_bindings).is_verified:
+                    verified_count += 1
+                    verified_dtos.append(c_net.to_dict())
+                else:
+                    rejected_count += 1
+            else:
+                c = EvidenceClaim(
+                    field_name=f"ledger_{idx}_{r.ref_id}",
+                    extracted_value=f"{r.ref_id}: {r.net}",
+                    derivation_mode="SPAN_QUOTE",
+                    numeric_value=r.net,
+                    currency_or_unit=currency,
+                    evidence_quote=r.raw_line,
+                    start_char=r.start_char,
+                    end_char=r.end_char,
+                )
+                if verify_claim_span(raw_a, c).is_verified:
+                    verified_count += 1
+                    verified_dtos.append(c.to_dict())
+                else:
+                    rejected_count += 1
 
             if r.gross > Decimal("0") and r.fee > Decimal("0"):
                 eff_pct = _q2((r.fee / r.gross) * Decimal("100"))
@@ -209,19 +263,53 @@ def run_statement_reconciler(req: WorkerRunRequest) -> WorkerRunResult:
                     )
 
         for idx, br in enumerate(bank_rows, start=1):
-            cb_span = EvidenceClaim(
-                field_name=f"bank_{idx}_{br.ref_id}",
-                extracted_value=f"{br.ref_id}: {br.net}",
-                derivation_mode="SPAN_QUOTE",
-                numeric_value=br.net,
-                currency_or_unit=currency,
-                evidence_quote=br.raw_line,
-                start_char=br.start_char,
-                end_char=br.end_char,
-            )
-            if verify_claim_span(raw_b, cb_span).is_verified:
-                verified_count += 1
-                verified_dtos.append(cb_span.to_dict())
+            if br.derived_net:
+                cb_gross = EvidenceClaim(
+                    field_name=f"bank_{idx}_{br.ref_id}_gross",
+                    extracted_value=f"{br.ref_id}: {br.gross}",
+                    derivation_mode="SPAN_QUOTE",
+                    numeric_value=br.gross,
+                    currency_or_unit=currency,
+                    evidence_quote=br.raw_line,
+                    start_char=br.start_char,
+                    end_char=br.end_char,
+                )
+                if verify_claim_span(raw_b, cb_gross).is_verified:
+                    verified_count += 1
+                    verified_dtos.append(cb_gross.to_dict())
+                else:
+                    rejected_count += 1
+
+                bank_bindings = {"gross": br.gross, "fee": br.fee}
+                cb_net = EvidenceClaim(
+                    field_name=f"bank_{idx}_{br.ref_id}",
+                    extracted_value=f"{br.ref_id}: {br.net}",
+                    derivation_mode="DECIMAL_FORMULA",
+                    numeric_value=br.net,
+                    currency_or_unit=currency,
+                    decimal_formula="gross - fee",
+                )
+                if verify_claim_span(raw_b, cb_net, verified_bindings=bank_bindings).is_verified:
+                    verified_count += 1
+                    verified_dtos.append(cb_net.to_dict())
+                else:
+                    rejected_count += 1
+            else:
+                cb_span = EvidenceClaim(
+                    field_name=f"bank_{idx}_{br.ref_id}",
+                    extracted_value=f"{br.ref_id}: {br.net}",
+                    derivation_mode="SPAN_QUOTE",
+                    numeric_value=br.net,
+                    currency_or_unit=currency,
+                    evidence_quote=br.raw_line,
+                    start_char=br.start_char,
+                    end_char=br.end_char,
+                )
+                if verify_claim_span(raw_b, cb_span).is_verified:
+                    verified_count += 1
+                    verified_dtos.append(cb_span.to_dict())
+                else:
+                    rejected_count += 1
 
         csv_lines = ["ref_id,source,description,gross,fee,net,reconciliation_status,currency"]
 
@@ -245,10 +333,10 @@ def run_statement_reconciler(req: WorkerRunRequest) -> WorkerRunResult:
 
                 if match_idx is not None:
                     unmatched_bank.remove(match_idx)
-                    csv_lines.append(f'{lr.ref_id},LEDGER,"{lr.description}",{lr.gross},{lr.fee},{lr.net},MATCHED,{currency}')
+                    csv_lines.append(f"{lr.ref_id},LEDGER,{_csv_safe_text(lr.description)},{lr.gross},{lr.fee},{lr.net},MATCHED,{currency}")
                 else:
                     total_discrepancy += abs(lr.net)
-                    csv_lines.append(f'{lr.ref_id},LEDGER,"{lr.description}",{lr.gross},{lr.fee},{lr.net},MISSING_IN_BANK,{currency}')
+                    csv_lines.append(f"{lr.ref_id},LEDGER,{_csv_safe_text(lr.description)},{lr.gross},{lr.fee},{lr.net},MISSING_IN_BANK,{currency}")
                     findings.append(
                         WorkerFinding(
                             code="MISSING_BANK_DEPOSIT",
@@ -275,7 +363,7 @@ def run_statement_reconciler(req: WorkerRunRequest) -> WorkerRunResult:
                     if other != bi
                 )
                 code = "DUPLICATE_OR_UNAUTHORIZED_BANK_ENTRY" if (is_dup or br.net < Decimal("0")) else "UNMATCHED_BANK_ENTRY"
-                csv_lines.append(f'{br.ref_id},BANK,"{br.description}",{br.gross},{br.fee},{br.net},{code},{currency}')
+                csv_lines.append(f"{br.ref_id},BANK,{_csv_safe_text(br.description)},{br.gross},{br.fee},{br.net},{code},{currency}")
                 findings.append(
                     WorkerFinding(
                         code=code,
@@ -298,7 +386,7 @@ def run_statement_reconciler(req: WorkerRunRequest) -> WorkerRunResult:
                 sig = (re.sub(r"\W+", "", lr.description.lower())[:24], lr.net)
                 if sig in seen_single:
                     total_discrepancy += abs(lr.net)
-                    csv_lines.append(f'{lr.ref_id},STATEMENT,"{lr.description}",{lr.gross},{lr.fee},{lr.net},DUPLICATE_ENTRY,{currency}')
+                    csv_lines.append(f"{lr.ref_id},STATEMENT,{_csv_safe_text(lr.description)},{lr.gross},{lr.fee},{lr.net},DUPLICATE_ENTRY,{currency}")
                     findings.append(
                         WorkerFinding(
                             code="DUPLICATE_STATEMENT_ROW",
@@ -315,7 +403,7 @@ def run_statement_reconciler(req: WorkerRunRequest) -> WorkerRunResult:
                     )
                 else:
                     seen_single[sig] = idx
-                    csv_lines.append(f'{lr.ref_id},STATEMENT,"{lr.description}",{lr.gross},{lr.fee},{lr.net},VERIFIED,{currency}')
+                    csv_lines.append(f"{lr.ref_id},STATEMENT,{_csv_safe_text(lr.description)},{lr.gross},{lr.fee},{lr.net},VERIFIED,{currency}")
 
         ledger_sum = sum((r.net for r in ledger_rows), Decimal("0.00"))
         bank_sum = sum((r.net for r in bank_rows), Decimal("0.00")) if bank_rows else ledger_sum
@@ -335,6 +423,10 @@ def run_statement_reconciler(req: WorkerRunRequest) -> WorkerRunResult:
             if verify_claim_span(raw_a, c_gap, verified_bindings=bindings).is_verified:
                 verified_count += 1
                 verified_dtos.append(c_gap.to_dict())
+            else:
+                rejected_count += 1
+        else:
+            rejected_count += 1
 
         draft = (
             f"Reconciliation Summary ({currency}):\n"

@@ -74,6 +74,15 @@ class TestFirewallMathAndSpans(unittest.TestCase):
         unsafe = enforce_action_policy("draft_dispute_email", {"path": "cat /etc/passwd"})
         self.assertFalse(unsafe.allowed)
 
+        # Formatted dollar string parses cleanly; malformed, NaN/Inf, bool, or negative amount_usd fails closed!
+        formatted_ok = enforce_action_policy("issue_refund", {"amount_usd": "$1,250.50"}, confirmed_by_human=True)
+        self.assertTrue(formatted_ok.allowed)
+
+        for bad_amt in ("not-a-number", "NaN", "inf", "-inf", float("nan"), float("inf"), -10.0, "-$5.00", True):
+            dec_bad = enforce_action_policy("issue_refund", {"amount_usd": bad_amt}, confirmed_by_human=True)
+            self.assertFalse(dec_bad.allowed, f"Expected fail-closed for amount_usd={bad_amt!r}")
+            self.assertTrue(dec_bad.requires_human_approval, f"Expected human approval required for amount_usd={bad_amt!r}")
+
     def test_post_filter_blocks_base64_secret_leaks_and_binding_commitments(self) -> None:
         b64_secret = base64.b64encode(b"token is sk_live_9988776655443322").decode("ascii")
         self.assertEqual(post_filter_worker_output(f"Result: {b64_secret}"), BLOCKED_LEAK_MSG)
@@ -105,6 +114,25 @@ class TestFirewallMathAndSpans(unittest.TestCase):
         extracted = extract_locale_numbers("Payout [ACCT_01] netted €1.240,50 after €36,00 fee.", "EUR")
         self.assertEqual([x[0] for x in extracted], [Decimal("1240.50"), Decimal("36.00")])
 
+        # Regression: EU comma decimal `0,125`, unbalanced parens rejected, and prefixed `$` masking in currency detection
+        from veriworker.locale_num import detect_dominant_currency
+
+        eu_frac = parse_currency_amount("€0,125")
+        self.assertIsNotNone(eu_frac)
+        assert eu_frac is not None
+        self.assertEqual(eu_frac.amount, Decimal("0.125"))
+
+        self.assertIsNone(parse_currency_amount("($310.00"))
+        self.assertIsNone(parse_currency_amount("$310.00)"))
+
+        self.assertEqual(detect_dominant_currency("R$ 3.450,00\nR$ 100,00"), "BRL")
+        self.assertEqual(detect_dominant_currency("CA$ 50.00\nCA$ 60.00\n$10.00"), "CAD")
+        self.assertEqual(detect_dominant_currency("A$ 120.00\nA$ 80.00"), "AUD")
+        self.assertEqual(detect_dominant_currency("S$ 45.00\nSGD 55.00"), "SGD")
+        self.assertEqual(detect_dominant_currency("MX$ 900.00\nMXN 100.00"), "MXN")
+        self.assertEqual(detect_dominant_currency("KES 12,500.00"), "KES")
+        self.assertEqual(detect_dominant_currency("₩50,000\n10,000 KRW"), "KRW")
+
     def test_ast_decimal_math_sandbox_verifies_exact_math_and_blocks_exploits(self) -> None:
         ok_res = evaluate_verified_formula(
             "round(qty * unit_price, 2) + tax",
@@ -123,6 +151,12 @@ class TestFirewallMathAndSpans(unittest.TestCase):
         ):
             bad = evaluate_verified_formula(exploit, {"x": Decimal("1")})
             self.assertFalse(bad.ok, f"Exploit was not blocked: {exploit}")
+
+        for non_finite in (Decimal("NaN"), Decimal("Infinity"), Decimal("-Infinity"), float("nan"), float("inf"), "NaN", "Infinity"):
+            nf = evaluate_verified_formula("x + 1", {"x": non_finite})
+            self.assertFalse(nf.ok, f"Non-finite binding should fail closed: {non_finite!r}")
+        huge_round = evaluate_verified_formula("round(1.25, 1000000000000000000000000000000)")
+        self.assertFalse(huge_round.ok)
 
     def test_byte_verifier_rejects_fabricated_numbers_and_bad_offsets(self) -> None:
         doc = "Line 1: Managed Backup | 20 x $45.00 = $900.00\n"
@@ -166,6 +200,26 @@ class TestFirewallMathAndSpans(unittest.TestCase):
             end_char=end,
         )
         self.assertFalse(verify_claim_span(doc, bad_slice).is_verified)
+
+        # Boolean offsets and non-finite Decimal numeric_value MUST fail closed
+        bool_offsets = EvidenceClaim(
+            field_name="bool_offset",
+            extracted_value="L",
+            derivation_mode="SPAN_QUOTE",
+            evidence_quote="Li",
+            start_char=False,  # type: ignore[arg-type]
+            end_char=True,  # type: ignore[arg-type]
+        )
+        self.assertEqual(verify_claim_span(doc, bool_offsets, min_quote_chars=1).rejection_reason, "non_integer_offsets")
+
+        nan_claim = EvidenceClaim(
+            field_name="nan_claim",
+            extracted_value="NaN",
+            derivation_mode="DECIMAL_FORMULA",
+            numeric_value=Decimal("NaN"),
+            decimal_formula="1 + 1",
+        )
+        self.assertFalse(verify_claim_span(doc, nan_claim).is_verified)
 
 
 if __name__ == "__main__":

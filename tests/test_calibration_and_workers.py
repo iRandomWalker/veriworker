@@ -154,6 +154,45 @@ class TestCalibrationAndWorkers(unittest.TestCase):
         self.assertEqual(res.verdict, "ABSTAINED_NEEDS_HUMAN")
         self.assertEqual(res.total_delta_amount, "0.00")
 
+    def test_multi_tax_accumulation_2col_reconciler_fallback_prefixes_and_csv_formula_guard(self) -> None:
+        # 1. Multiple tax/shipping/discount lines accumulate without false GRAND_TOTAL_MISMATCH + CSV injection guard
+        inv = (
+            '=CMD|"calc" Service | 2 x $100.00 = $200.00\n'
+            "Subtotal: $200.00\n"
+            "Sales Tax (State): $12.00\n"
+            "Tax (County): $4.00\n"
+            "Shipping: $10.00\n"
+            "Delivery: $5.00\n"
+            "Discount: $15.00\n"
+            "Promo: $5.00\n"
+            "Total Due: $211.00\n"
+        )
+        r_inv = execute_worker(WorkerRunRequest(worker_id="invoice_po_auditor", scrubbed_input=inv))
+        self.assertEqual(r_inv.verdict, "SETTLED_VERIFIED")
+        self.assertEqual(r_inv.total_delta_amount, "0.00")
+        self.assertIn("\"'=CMD|\"\"calc\"\" Service\"", r_inv.csv_export)
+
+        # 2. Fallback row IDs LROW-01 vs BROW-01 do NOT collide across mismatched amounts, and 2-column (gross, fee) grounds on gross + DECIMAL_FORMULA
+        ledger_2col = "Stripe Batch Alpha, $1,000.00, $25.00\n"
+        bank_diff = "=Wire Memo \"Evil\", $500.00\n"
+        r_rec = execute_worker(
+            WorkerRunRequest(
+                worker_id="statement_reconciler",
+                scrubbed_input=ledger_2col,
+                secondary_scrubbed_input=bank_diff,
+            )
+        )
+        self.assertEqual(r_rec.verdict, "SETTLED_VERIFIED")
+        codes = {f.code for f in r_rec.findings}
+        self.assertIn("MISSING_BANK_DEPOSIT", codes)
+        self.assertIn("UNMATCHED_BANK_ENTRY", codes)
+        self.assertIn("LROW-01", r_rec.csv_export)
+        self.assertIn("BROW-01", r_rec.csv_export)
+        self.assertIn("\"'=Wire Memo \"\"Evil\"\"\"", r_rec.csv_export)
+        modes = {c["derivation_mode"] for c in r_rec.verified_claims}
+        self.assertIn("SPAN_QUOTE", modes)
+        self.assertIn("DECIMAL_FORMULA", modes)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -50,6 +50,15 @@ def verify_claim_span(
     min_quote_chars: int = 2,
 ) -> SpanVerificationOutcome:
     """Verify an extracted claim either by exact slice identity or by AST `Decimal` formula."""
+    if claim.numeric_value is not None and (
+        isinstance(claim.numeric_value, bool) or not claim.numeric_value.is_finite()
+    ):
+        return SpanVerificationOutcome(
+            is_verified=False,
+            status="REJECTED_UNGROUNDED",
+            rejection_reason="non_finite_numeric_target",
+        )
+
     if claim.derivation_mode == "DECIMAL_FORMULA":
         if claim.numeric_value is None or not claim.decimal_formula:
             return SpanVerificationOutcome(
@@ -96,7 +105,7 @@ def verify_claim_span(
     end = claim.end_char
     quote = claim.evidence_quote
 
-    if not isinstance(start, int) or not isinstance(end, int):
+    if isinstance(start, bool) or isinstance(end, bool) or not isinstance(start, int) or not isinstance(end, int):
         return SpanVerificationOutcome(
             is_verified=False,
             status="REJECTED_UNGROUNDED",

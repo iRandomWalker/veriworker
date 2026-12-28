@@ -18,6 +18,12 @@ from typing import List, Optional, Tuple
 SYMBOL_TO_CURRENCY = {
     "$": "USD",
     "US$": "USD",
+    "CA$": "CAD",
+    "C$": "CAD",
+    "A$": "AUD",
+    "AU$": "AUD",
+    "S$": "SGD",
+    "MX$": "MXN",
     "€": "EUR",
     "£": "GBP",
     "₹": "INR",
@@ -32,6 +38,7 @@ SYMBOL_TO_CURRENCY = {
     "CAD": "CAD",
     "AUD": "AUD",
     "SGD": "SGD",
+    "KRW": "KRW",
     "USD": "USD",
     "EUR": "EUR",
     "GBP": "GBP",
@@ -43,15 +50,16 @@ SYMBOL_TO_CURRENCY = {
 }
 
 _CURRENCY_PREFIX_RE = re.compile(
-    r"^\s*(\()?\s*([-+])?\s*(US\$|R\$|CHF|USD|EUR|GBP|INR|BRL|NGN|PHP|JPY|KES|MXN|CAD|AUD|SGD|[$€£₹₦₱¥₩])?\s*"
+    r"^\s*(\()?\s*([-+])?\s*(US\$|CA\$|AU\$|MX\$|R\$|A\$|S\$|C\$|CHF|USD|EUR|GBP|INR|BRL|NGN|PHP|JPY|KES|MXN|CAD|AUD|SGD|KRW|[$€£₹₦₱¥₩])?\s*([-+])?\s*"
     r"([0-9][0-9.,' \u00A0]*[0-9]|[0-9]+)"
-    r"\s*(USD|EUR|GBP|INR|BRL|NGN|PHP|JPY|CHF|[$€£₹₦₱¥₩])?\s*(\))?\s*$"
+    r"\s*(USD|EUR|GBP|INR|BRL|NGN|PHP|JPY|CHF|KES|MXN|CAD|AUD|SGD|KRW|[$€£₹₦₱¥₩])?\s*(\))?\s*$"
 )
 
 _SPAN_NUM_RE = re.compile(
-    r"(?:(?:US\$|R\$|CHF|USD|EUR|GBP|INR|BRL|NGN|PHP|JPY|KES|MXN|CAD|AUD|SGD|[$€£₹₦₱¥₩])\s*)?"
+    r"(?:(?<![\w\d])[-+]\s*)?"
+    r"(?:(?:US\$|CA\$|AU\$|MX\$|R\$|A\$|S\$|C\$|CHF|USD|EUR|GBP|INR|BRL|NGN|PHP|JPY|KES|MXN|CAD|AUD|SGD|KRW|[$€£₹₦₱¥₩])\s*)?"
     r"[-+]?(?:\d{1,3}(?:,\d{2})*,\d{3}(?:\.\d+)?|\d{1,3}(?:[.,' \u00A0]\d{3})+(?:[.,]\d+)?|\d+(?:[.,]\d+)?)"
-    r"(?:\s*(?:USD|EUR|GBP|INR|BRL|NGN|PHP|JPY|CHF|[$€£₹₦₱¥₩]))?"
+    r"(?:\s*(?:USD|EUR|GBP|INR|BRL|NGN|PHP|JPY|CHF|KES|MXN|CAD|AUD|SGD|KRW|[$€£₹₦₱¥₩]))?"
 )
 
 
@@ -81,8 +89,10 @@ def _normalize_numeric_body(raw_digits: str) -> Decimal:
             normalized = cleaned.replace(",", "")
     elif has_comma and not has_dot:
         parts = cleaned.split(",")
-        # If single comma followed by 1 or 2 digits (e.g. `980,50` or `12,5`), treat comma as decimal
-        if len(parts) == 2 and len(parts[1]) in (1, 2):
+        # Single comma with `0,` (e.g. `0,125`), 1-2 fractional digits (`980,50`, `12,5`), or 4+ fractional digits -> decimal
+        if len(parts) == 2 and parts[0] == "0":
+            normalized = "0." + parts[1]
+        elif len(parts) == 2 and len(parts[1]) != 3:
             normalized = cleaned.replace(",", ".")
         else:
             # Thousands grouping (`1,250` or Indian `1,25,000`)
@@ -110,13 +120,18 @@ def parse_currency_amount(raw: str, default_currency: str = "USD") -> Optional[P
     m = _CURRENCY_PREFIX_RE.match(raw.strip())
     if not m:
         return None
-    open_paren, sign_ch, pre_sym, body, post_sym, close_paren = m.groups()
+    open_paren, sign_ch, pre_sym, inner_sign_ch, body, post_sym, close_paren = m.groups()
+    if bool(open_paren) != bool(close_paren):
+        return None
+    if sign_ch and inner_sign_ch:
+        return None
     try:
         val = _normalize_numeric_body(body)
     except (InvalidOperation, ValueError):
         return None
 
-    is_neg = (sign_ch == "-") or bool(open_paren and close_paren)
+    eff_sign = sign_ch or inner_sign_ch
+    is_neg = (eff_sign == "-") or bool(open_paren and close_paren)
     if is_neg:
         val = -abs(val)
 
@@ -125,27 +140,47 @@ def parse_currency_amount(raw: str, default_currency: str = "USD") -> Optional[P
     return ParsedCurrencyNumber(amount=val, currency=currency, raw_token=raw.strip())
 
 
+_PREFIXED_DOLLAR_RULES: Tuple[Tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"(?<![A-Za-z])US\$"), "USD"),
+    (re.compile(r"(?<![A-Za-z])CA\$"), "CAD"),
+    (re.compile(r"(?<![A-Za-z])(?:AU|A)\$"), "AUD"),
+    (re.compile(r"(?<![A-Za-z])S\$"), "SGD"),
+    (re.compile(r"(?<![A-Za-z])MX\$"), "MXN"),
+    (re.compile(r"(?<![A-Za-z])R\$"), "BRL"),
+)
+
+
 def detect_dominant_currency(text: str, fallback: str = "USD") -> str:
     """Detect the dominant currency symbol/ISO code in `text`."""
+    if not text:
+        return fallback if fallback != "AUTO" else "USD"
     counts: dict[str, int] = {}
+    working = text
+    for rx, iso in _PREFIXED_DOLLAR_RULES:
+        matches = list(rx.finditer(working))
+        if matches:
+            counts[iso] = counts.get(iso, 0) + len(matches)
+            working = rx.sub(" ", working)
+
     for sym, iso in (
-        ("US$", "USD"),
-        ("R$", "BRL"),
         ("€", "EUR"),
         ("£", "GBP"),
         ("₹", "INR"),
         ("₦", "NGN"),
         ("₱", "PHP"),
         ("¥", "JPY"),
-        ("CHF", "CHF"),
-        ("EUR", "EUR"),
-        ("GBP", "GBP"),
-        ("INR", "INR"),
+        ("₩", "KRW"),
         ("$", "USD"),
     ):
-        hits = text.count(sym)
+        hits = working.count(sym)
         if hits > 0:
             counts[iso] = counts.get(iso, 0) + hits
+
+    for iso in ("CHF", "EUR", "GBP", "INR", "BRL", "NGN", "PHP", "JPY", "CAD", "AUD", "SGD", "MXN", "KES", "KRW", "USD"):
+        iso_hits = len(re.findall(rf"\b{iso}\b", working))
+        if iso_hits > 0:
+            counts[iso] = counts.get(iso, 0) + iso_hits
+
     if not counts:
         return fallback if fallback != "AUTO" else "USD"
     return max(counts.items(), key=lambda kv: kv[1])[0]
@@ -158,12 +193,17 @@ def extract_locale_numbers(text: str, default_currency: str = "USD") -> List[Tup
         return out
     for m in _SPAN_NUM_RE.finditer(text):
         tok = m.group(0)
+        start, end = m.start(), m.end()
         # Skip placeholders like `[PERSON_01]` or `[DATE_01]`
-        before = text[max(0, m.start() - 8):m.start()]
-        after = text[m.end():min(len(text), m.end() + 2)]
+        before = text[max(0, start - 8):start]
+        after = text[end:min(len(text), end + 2)]
         if "[" in before and "]" in after:
             continue
+        if start > 0 and end < len(text) and text[start - 1] == "(" and text[end] == ")":
+            tok = f"({tok})"
+            start -= 1
+            end += 1
         parsed = parse_currency_amount(tok, default_currency=default_currency)
         if parsed is not None:
-            out.append((parsed.amount, parsed.currency, m.start(), m.end()))
+            out.append((parsed.amount, parsed.currency, start, end))
     return out
