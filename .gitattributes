@@ -1,0 +1,3 @@
+# Mark compiled browser IIFE bundle (emitted from Strict TypeScript `src/**/*.ts` by `scripts/sync_contract.py`)
+# as generated so GitHub Linguist reports 0.0% JavaScript (Rust + Python + Strict TypeScript).
+web/assets/app.js linguist-generated=true

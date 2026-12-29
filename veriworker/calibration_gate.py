@@ -1,7 +1,7 @@
 """Platt & PAVA Isotonic Calibration, Chow Optimal Abstention & Hard 2-Rung Circuit Breaker.
 
-Adapted from `VeriLadder` (`veriladder/calibration.py` & `veriladder/ladder.py`).
-Enforces `MAX_LLM_CALLS_PER_TASK = 2` and `quota_charged = 0` on abstained runs.
+Dual-engine execution: GIL-free Rust O(N) PAVA & Newton-Raphson Platt solver (`veriworker._core_rs`)
+with 100%-compatible pure-Python stdlib fallback.
 """
 
 from __future__ import annotations
@@ -9,6 +9,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 import math
 from typing import Callable, List, Optional, Sequence, Tuple
+
+from .rust_accel import _RUST_MOD
 
 MAX_LLM_CALLS_PER_TASK = 2
 
@@ -63,14 +65,14 @@ class CircuitBreakerDecision:
     abstention_reasons: Tuple[str, ...] = ()
 
 
-def compute_calibration_metrics(
+def compute_calibration_metrics_python(
     probs: Sequence[float],
     labels: Sequence[bool],
     n_bins: int = 10,
 ) -> CalibrationMetrics:
-    """Compute Expected Calibration Error (ECE), Maximum Calibration Error (MCE), and Brier score."""
+    """Pure-Python stdlib reference ECE, MCE, and Brier score computation."""
     n = len(probs)
-    if n == 0 or len(labels) != n:
+    if n == 0 or len(labels) != n or n_bins <= 0:
         raise ValueError("probs and labels must be non-empty and equal length")
 
     brier = sum((p - (1.0 if y else 0.0)) ** 2 for p, y in zip(probs, labels)) / n
@@ -103,6 +105,29 @@ def compute_calibration_metrics(
     )
 
 
+def compute_calibration_metrics(
+    probs: Sequence[float],
+    labels: Sequence[bool],
+    n_bins: int = 10,
+    *,
+    use_rust: bool = True,
+) -> CalibrationMetrics:
+    """Compute Expected Calibration Error (ECE), Maximum Calibration Error (MCE), and Brier score."""
+    if use_rust and _RUST_MOD is not None:
+        ece, mce, brier, bins = _RUST_MOD.compute_calibration_metrics_rs(
+            [float(p) for p in probs],
+            [bool(y) for y in labels],
+            int(n_bins),
+        )
+        return CalibrationMetrics(
+            ece=float(ece),
+            mce=float(mce),
+            brier=float(brier),
+            bins=tuple((float(lo), float(mc), float(ea), int(cnt)) for lo, mc, ea, cnt in bins),
+        )
+    return compute_calibration_metrics_python(probs, labels, n_bins=n_bins)
+
+
 class PlattCalibrator:
     """Post-hoc Platt Scaling `p_cal = sigmoid(a * logit(s) + b)` with Bayesian target smoothing."""
 
@@ -110,7 +135,7 @@ class PlattCalibrator:
         self.a: float = a
         self.b: float = b
 
-    def fit(self, raw_scores: Sequence[float], labels: Sequence[bool], max_iter: int = 80) -> "PlattCalibrator":
+    def fit_python(self, raw_scores: Sequence[float], labels: Sequence[bool], max_iter: int = 80) -> "PlattCalibrator":
         n = len(raw_scores)
         if n == 0 or len(labels) != n:
             raise ValueError("raw_scores and labels must match and be non-empty")
@@ -172,6 +197,25 @@ class PlattCalibrator:
         self.b = b
         return self
 
+    def fit(
+        self,
+        raw_scores: Sequence[float],
+        labels: Sequence[bool],
+        max_iter: int = 80,
+        *,
+        use_rust: bool = True,
+    ) -> "PlattCalibrator":
+        if use_rust and _RUST_MOD is not None:
+            a, b = _RUST_MOD.fit_platt_newton_rs(
+                [float(s) for s in raw_scores],
+                [bool(y) for y in labels],
+                int(max_iter),
+            )
+            self.a = float(a)
+            self.b = float(b)
+            return self
+        return self.fit_python(raw_scores, labels, max_iter=max_iter)
+
     def predict(self, raw_score: float) -> float:
         return round(_sigmoid(self.a * _logit(raw_score) + self.b), 4)
 
@@ -187,7 +231,7 @@ class IsotonicCalibrator:
         self._thresholds: List[float] = list(thresholds) if thresholds else [0.35, 0.55, 0.72, 0.85, 0.94, 1.0]
         self._values: List[float] = list(values) if values else [0.22, 0.51, 0.74, 0.88, 0.95, 0.985]
 
-    def fit(self, raw_scores: Sequence[float], labels: Sequence[bool]) -> "IsotonicCalibrator":
+    def fit_python(self, raw_scores: Sequence[float], labels: Sequence[bool]) -> "IsotonicCalibrator":
         if not raw_scores or len(raw_scores) != len(labels):
             raise ValueError("raw_scores and labels must match and be non-empty")
 
@@ -209,6 +253,23 @@ class IsotonicCalibrator:
         self._thresholds = [blk[1] for blk in blocks]
         self._values = [min(0.995, max(0.005, blk[2] / blk[3])) for blk in blocks]
         return self
+
+    def fit(
+        self,
+        raw_scores: Sequence[float],
+        labels: Sequence[bool],
+        *,
+        use_rust: bool = True,
+    ) -> "IsotonicCalibrator":
+        if use_rust and _RUST_MOD is not None:
+            thresholds, values = _RUST_MOD.fit_isotonic_pava_rs(
+                [float(s) for s in raw_scores],
+                [bool(y) for y in labels],
+            )
+            self._thresholds = [float(t) for t in thresholds]
+            self._values = [float(v) for v in values]
+            return self
+        return self.fit_python(raw_scores, labels)
 
     def predict(self, raw_score: float) -> float:
         clamped = min(1.0, max(0.0, raw_score))
@@ -298,7 +359,6 @@ def run_two_rung_circuit_breaker(
     last_reasons: Tuple[str, ...] = ("no_rung_succeeded",)
     last_p = 0.0
 
-    # Rung 0: Deterministic zero-token fast path
     if rung0_attempt is not None:
         payload, ver, rej, schema_ok, reasons = rung0_attempt()
         p_cal = compute_composite_confidence(
@@ -320,7 +380,6 @@ def run_two_rung_circuit_breaker(
                 abstention_reasons=(),
             )
 
-    # Rung 1 & Rung 2: Hard-capped at MAX_LLM_CALLS_PER_TASK (2)
     for rung_idx, fn in ((1, rung1_llm_attempt), (2, rung2_llm_attempt)):
         if fn is None or llm_calls >= MAX_LLM_CALLS_PER_TASK:
             continue
@@ -345,7 +404,6 @@ def run_two_rung_circuit_breaker(
                 abstention_reasons=(),
             )
 
-    # Principled Chow abstention: 0 quota charged!
     return CircuitBreakerDecision(
         verdict="ABSTAINED_NEEDS_HUMAN",
         rung_used=min(2, llm_calls),

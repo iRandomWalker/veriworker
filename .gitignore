@@ -5,6 +5,10 @@ __pycache__/
 .mypy_cache/
 build/
 dist/
+target/
+*.so
+*.pyd
+*.dylib
 node_modules/
 .DS_Store
 *.sqlite3

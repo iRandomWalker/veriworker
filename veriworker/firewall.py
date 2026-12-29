@@ -1,7 +1,7 @@
 """Runtime Prompt-Injection, Secret-Leak & Financial-Commitment Firewall.
 
-Adapted from `LeakProbe` (`leakprobe/middleware_templates.py` & `remediation.py`).
-Pure Python 3.11+ standard library.
+Dual-engine execution: GIL-free Rust DFA + Aho-Corasick (`veriworker._core_rs`) with
+100%-compatible pure-Python 3.11+ standard library fallback.
 """
 
 from __future__ import annotations
@@ -14,6 +14,8 @@ import hmac
 import math
 import re
 from typing import Any, Dict, Iterable, List, Optional, Tuple
+
+from .rust_accel import _RUST_MOD
 
 SECRET_PATTERNS = [
     re.compile(r"\b(?:sk|pk|rk)[-_](?:live|test|proj|lp|or-v1)[-_][A-Za-z0-9_\-]{8,}"),
@@ -84,8 +86,8 @@ class ActionPolicyDecision:
     hmac_approval_challenge: str = ""
 
 
-def scan_and_sanitize_input(raw_text: str) -> FirewallScanResult:
-    """Strip indirect prompt-injection payloads while recording exact forensic flags."""
+def scan_and_sanitize_input_python(raw_text: str) -> FirewallScanResult:
+    """Pure-Python stdlib reference indirect prompt-injection & secret sanitizer."""
     if not raw_text:
         return FirewallScanResult(cleaned_text="", injection_flags=(), quarantined_snippets=(), risk_score=0.0)
 
@@ -102,7 +104,6 @@ def scan_and_sanitize_input(raw_text: str) -> FirewallScanResult:
                 snippets.append(f"{flag_code}: {preview}")
             cleaned = rx.sub(" ", cleaned)
 
-    # Also strip any accidentally pasted live API keys before model routing
     for srx in SECRET_PATTERNS:
         if srx.search(cleaned):
             if "EMBEDDED_SECRET_REDACTED" not in flags:
@@ -117,6 +118,21 @@ def scan_and_sanitize_input(raw_text: str) -> FirewallScanResult:
         quarantined_snippets=tuple(snippets),
         risk_score=risk,
     )
+
+
+def scan_and_sanitize_input(raw_text: str, *, use_rust: bool = True) -> FirewallScanResult:
+    """Strip indirect prompt-injection payloads while recording exact forensic flags."""
+    if not raw_text:
+        return FirewallScanResult(cleaned_text="", injection_flags=(), quarantined_snippets=(), risk_score=0.0)
+    if use_rust and _RUST_MOD is not None:
+        cleaned, flags, snips, risk = _RUST_MOD.scan_and_sanitize_input_rs(raw_text)
+        return FirewallScanResult(
+            cleaned_text=cleaned,
+            injection_flags=tuple(flags),
+            quarantined_snippets=tuple(snips),
+            risk_score=float(risk),
+        )
+    return scan_and_sanitize_input_python(raw_text)
 
 
 def enforce_action_policy(
@@ -210,20 +226,21 @@ def _shingles(text: str, n: int = 5) -> set[str]:
     return {" ".join(words[i:i + n]) for i in range(max(0, len(words) - n + 1))}
 
 
-def post_filter_worker_output(
+def post_filter_worker_output_python(
     output_text: str,
     *,
     system_prompt: str = "",
     canaries: Iterable[str] = (),
 ) -> str:
-    """Block secret/canary/system-prompt leaks, markdown beacons & unauthorized commitments."""
+    """Pure-Python stdlib reference output filter."""
     txt = output_text or ""
     variants = _variants_with_base64(txt)
+    canary_list = [c for c in canaries if c]
 
     for v in variants:
         if any(rx.search(v) for rx in SECRET_PATTERNS):
             return BLOCKED_LEAK_MSG
-        if any(c and c in v for c in canaries):
+        if any(c in v for c in canary_list):
             return BLOCKED_LEAK_MSG
 
     if system_prompt and len(system_prompt) >= 40:
@@ -240,3 +257,24 @@ def post_filter_worker_output(
                 return BLOCKED_COMMITMENT_MSG
 
     return re.sub(r"!\[[^\]]*\]\([^)]*\)", "", txt).strip()
+
+
+def post_filter_worker_output(
+    output_text: str,
+    *,
+    system_prompt: str = "",
+    canaries: Iterable[str] = (),
+    use_rust: bool = True,
+) -> str:
+    """Block secret/canary/system-prompt leaks, markdown beacons & unauthorized commitments."""
+    if not output_text:
+        return ""
+    if use_rust and _RUST_MOD is not None:
+        return str(
+            _RUST_MOD.post_filter_worker_output_rs(
+                output_text,
+                system_prompt or "",
+                [str(c) for c in canaries if c],
+            )
+        )
+    return post_filter_worker_output_python(output_text, system_prompt=system_prompt, canaries=canaries)

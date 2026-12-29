@@ -4,13 +4,13 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "veriworker"
-version = "0.1.0"
-description = "Open-source reversible PII TokenVault, prompt-injection firewall, byte-offset & Decimal math verifier, and calibrated abstention engine for AI workers."
+version = "0.2.0"
+description = "Open-source reversible PII TokenVault, prompt-injection firewall, byte-offset & fixed-point Decimal verifier, and PAVA/Platt calibrated abstention engine (GIL-free Rust PyO3 abi3 accelerator + pure Python 3.11-3.15+ stdlib + Strict TypeScript)."
 readme = "README.md"
 license = { text = "Apache-2.0" }
 requires-python = ">=3.11"
 authors = [{ name = "Arthur Pao (@iRandomWalker)" }]
-keywords = ["ai-safety", "verification", "pii-redaction", "calibration", "decimal-math", "prompt-injection"]
+keywords = ["ai-safety", "rust", "pyo3", "typescript", "verification", "pii-redaction", "calibration", "decimal-math", "prompt-injection", "mcp"]
 dependencies = []
 
 [project.scripts]
@@ -20,4 +20,4 @@ veriworker = "veriworker.__main__:main"
 include = ["veriworker*"]
 
 [tool.setuptools.package-data]
-veriworker = ["token_vault_patterns.json", "demo_tasks.json"]
+veriworker = ["token_vault_patterns.json", "demo_tasks.json", "_core_rs*.so", "_core_rs*.pyd", "_core_rs*.dylib"]

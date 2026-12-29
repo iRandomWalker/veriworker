@@ -1,11 +1,10 @@
-"""Reversible PII/PHI TokenVault (Python server & CLI implementation).
+"""Reversible PII/PHI TokenVault (GIL-free Rust `PyO3` DFA + pure-Python stdlib reference).
 
-Maintains 100% deterministic token-assignment parity with `src/vault/tokenVault.ts`
+Maintains 100% deterministic token-assignment parity across:
+  - Rust native accelerator (`rust/veriworker_core/src/vault.rs`)
+  - Python stdlib reference (`tokenize_to_vault_python`)
+  - Strict TypeScript browser/SDK vault (`src/vault/tokenVault.ts`)
 using the shared `token_vault_patterns.json` specification.
-- Preserves all currency amounts, quantities, tax percentages, dates needed for
-  reconciliation, and line-item SKUs.
-- Replaces sensitive identifiers with indexed tokens (`[PERSON_01]`, `[EMAIL_01]`,
-  `[TAXID_01]`, `[IBAN_01]`, `[GOVID_01]`, `[ACCT_01]`, `[PHONE_01]`, `[ADDR_01]`).
 """
 
 from __future__ import annotations
@@ -15,6 +14,8 @@ import json
 from pathlib import Path
 import re
 from typing import Dict, List, Pattern, Tuple
+
+from .rust_accel import _RUST_MOD
 
 PATTERNS_PATH = Path(__file__).with_name("token_vault_patterns.json")
 _FLAG_MAP = {"i": re.IGNORECASE, "m": re.MULTILINE, "s": re.DOTALL}
@@ -61,8 +62,8 @@ class TokenVaultResult:
         }
 
 
-def tokenize_to_vault(raw_text: str) -> TokenVaultResult:
-    """Replace sensitive US & global PII/PHI with deterministic reversible tokens."""
+def tokenize_to_vault_python(raw_text: str) -> TokenVaultResult:
+    """Pure-Python stdlib reference PII/PHI tokenizer."""
     if not raw_text:
         return TokenVaultResult(scrubbed_text="")
 
@@ -116,17 +117,40 @@ def tokenize_to_vault(raw_text: str) -> TokenVaultResult:
     )
 
 
-def detokenize_from_vault(scrubbed_text: str, reverse_map: Dict[str, str]) -> str:
-    """Restore original PII values locally using `reverse_map`."""
+def tokenize_to_vault(raw_text: str, *, use_rust: bool = True) -> TokenVaultResult:
+    """Replace sensitive US & global PII/PHI with deterministic reversible tokens."""
+    if not raw_text:
+        return TokenVaultResult(scrubbed_text="")
+    if use_rust and _RUST_MOD is not None:
+        scrubbed, fwd, rev, cnt = _RUST_MOD.tokenize_to_vault_rs(str(raw_text))
+        return TokenVaultResult(
+            scrubbed_text=scrubbed,
+            forward_map=dict(fwd),
+            reverse_map=dict(rev),
+            counts_by_category=dict(cnt),
+        )
+    return tokenize_to_vault_python(raw_text)
+
+
+def detokenize_from_vault_python(scrubbed_text: str, reverse_map: Dict[str, str]) -> str:
+    """Pure-Python stdlib reference PII re-hydrator."""
     if not scrubbed_text or not reverse_map:
         return scrubbed_text
     out = scrubbed_text
-    # Replace longer tokens first to avoid partial collisions
     for tok in sorted(reverse_map.keys(), key=len, reverse=True):
         out = out.replace(tok, reverse_map[tok])
     return out
 
 
-def scrub_residual_pii(text: str) -> str:
+def detokenize_from_vault(scrubbed_text: str, reverse_map: Dict[str, str], *, use_rust: bool = True) -> str:
+    """Restore original PII values locally using `reverse_map` (single-pass Aho-Corasick in Rust)."""
+    if not scrubbed_text or not reverse_map:
+        return scrubbed_text
+    if use_rust and _RUST_MOD is not None:
+        return str(_RUST_MOD.detokenize_from_vault_rs(scrubbed_text, reverse_map))
+    return detokenize_from_vault_python(scrubbed_text, reverse_map)
+
+
+def scrub_residual_pii(text: str, *, use_rust: bool = True) -> str:
     """Defense-in-depth one-way scrub discarding the reverse map immediately."""
-    return tokenize_to_vault(text).scrubbed_text
+    return tokenize_to_vault(text, use_rust=use_rust).scrubbed_text

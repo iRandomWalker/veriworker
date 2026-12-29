@@ -1,14 +1,21 @@
 {
   "name": "@veriworker/core",
-  "version": "0.1.0",
-  "description": "Strict TypeScript Reversible RAM TokenVault, Prompt-Injection Scanner & Client-First Deterministic Verifier (Zero Runtime Dependencies)",
+  "version": "0.2.0",
+  "description": "Strict TypeScript Reversible RAM TokenVault, Fixed-Point BigInt Decimal Verifier & Prompt-Injection Scanner (Zero Runtime Dependencies, 0% Handwritten JS)",
   "license": "Apache-2.0",
   "type": "module",
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
+  "files": [
+    "dist",
+    "schemas"
+  ],
   "scripts": {
     "typecheck": "tsc --noEmit",
     "build": "python3 scripts/sync_contract.py",
+    "build:rust": "python3 scripts/build_rust_core.py",
+    "prepack": "python3 scripts/sync_contract.py",
+    "bench": "python3 benchmarks/bench_rust_vs_python.py",
     "test": "python3 scripts/sync_contract.py --check && python3 -m unittest discover -s tests -v"
   },
   "dependencies": {}
